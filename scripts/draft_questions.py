@@ -24,6 +24,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
+from finrag.generate import OLLAMA_OPTIONS
 from finrag.index import HybridIndex
 from finrag.ingest import Chunk
 from finrag.numbers import normalize_text, numbers_match, parse_numbers
@@ -107,7 +108,7 @@ class OllamaDrafter:
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
             format=Draft.model_json_schema(),  # constrained JSON output
-            options={"temperature": 0},
+            options=OLLAMA_OPTIONS,
         )
         try:
             return Draft.model_validate_json(response.message.content)

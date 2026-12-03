@@ -5,14 +5,15 @@ from pathlib import Path
 
 import streamlit as st
 
-from finrag.generate import make_generator
+from finrag.generate import MissingKeyError, make_generator
 from finrag.index import HybridIndex
 from finrag.pipeline import RAG
 
 INDEX_DIR = Path("data/index")
 MODELS = {
     "claude": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
-    "ollama": ["gpt-oss:20b"],
+    "mistral": ["mistral-large-4-0", "mistral-small-latest"],
+    "ollama": ["gpt-oss:20b", "mistral-small3.2"],
 }
 
 st.set_page_config(page_title="finrag - annual report analyst", page_icon="📊", layout="wide")
@@ -67,7 +68,12 @@ question = st.text_input(
     placeholder="Quel est le chiffre d'affaires 2025 de ... ?",
 )
 if question:
-    rag = RAG(index, make_generator(backend, model), top_k=top_k)
+    try:
+        generator = make_generator(backend, model)
+    except (MissingKeyError, ImportError) as exc:
+        st.error(f"The {backend} backend is not ready: {exc}. See the README (API keys).")
+        st.stop()
+    rag = RAG(index, generator, top_k=top_k)
     with st.spinner("Searching the reports..."):
         result = rag.ask(question, company=None if company == "All companies" else company)
     answer = result.answer

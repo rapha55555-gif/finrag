@@ -2,10 +2,14 @@
 
 from types import SimpleNamespace as NS
 
+import pytest
+
 from finrag.generate import (
     FALLBACK_BETA,
     NOT_FOUND,
     ClaudeGenerator,
+    MissingKeyError,
+    MistralGenerator,
     OllamaGenerator,
     best_quote,
 )
@@ -104,11 +108,14 @@ def test_ollama_parses_bracket_citations(index):
         prompt_eval_count=900,
         eval_count=20,
     )
-    client = NS(chat=lambda **kwargs: reply)
+    requests = []
+    client = NS(chat=lambda **kwargs: requests.append(kwargs) or reply)
     answer = OllamaGenerator(client=client).answer("Effectifs ?", hits)
     assert [c.page for c in answer.citations] == [hits[0].chunk.page]  # [9] is out of range
     assert answer.text == "3 210 salariés fin 2025 [1]."
     assert answer.cost_usd == 0.0
+    # Ollama's default window (4,096 tokens) is too short for eight excerpts plus reasoning
+    assert requests[0]["options"]["num_ctx"] >= 8192
 
 
 def test_ollama_markers_are_renumbered_to_match_the_citation_list(index):
@@ -148,3 +155,41 @@ def test_ollama_accepts_fullwidth_citation_brackets(index):
     reply = NS(message=NS(content="3 210 salariés 【1†L2】."), prompt_eval_count=1, eval_count=1)
     answer = OllamaGenerator(client=NS(chat=lambda **kwargs: reply)).answer("q", hits)
     assert answer.text == "3 210 salariés [1]." and len(answer.citations) == 1
+
+
+def mistral_reply(content, model="mistral-large-4-0"):
+    usage = NS(prompt_tokens=1_000_000, completion_tokens=1_000_000)
+    return NS(choices=[NS(message=NS(content=content))], model=model, usage=usage)
+
+
+class FakeMistral:
+    def __init__(self, reply):
+        self.calls = []
+        self.chat = NS(complete=lambda **kwargs: self.calls.append(kwargs) or reply)
+
+
+def test_mistral_checks_citations_and_prices_the_answer(index):
+    hits = index.search("chiffre d'affaires effectifs salariés", k=3)
+    revenue = next(i for i, h in enumerate(hits) if "1 234,5" in h.chunk.text)
+    client = FakeMistral(mistral_reply(f"Le chiffre d'affaires est de 1 234,5 M€ [{revenue + 1}]."))
+    answer = MistralGenerator(client=client).answer("Chiffre d'affaires 2025 ?", hits)
+
+    assert answer.text == "Le chiffre d'affaires est de 1 234,5 M€ [1]."
+    assert [c.page for c in answer.citations] == [2]
+    assert answer.cost_usd == 0.70 + 2.10  # 1M tokens in and out, Mistral Large family price
+    call = client.calls[0]
+    assert call["model"] == "mistral-large-4-0" and call["temperature"] == 0
+    assert [m["role"] for m in call["messages"]] == ["system", "user"]
+
+
+def test_mistral_reads_chunked_content_and_abstains(index):
+    hits = index.search("effectifs", k=1)
+    chunks = [NS(type="thinking", thinking=[]), NS(type="text", text=NOT_FOUND)]
+    answer = MistralGenerator(client=FakeMistral(mistral_reply(chunks))).answer("q", hits)
+    assert answer.not_found and not answer.citations
+
+
+def test_mistral_needs_a_key(monkeypatch):
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    with pytest.raises(MissingKeyError, match="MISTRAL_API_KEY"):
+        MistralGenerator()

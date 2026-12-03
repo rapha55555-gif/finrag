@@ -1,17 +1,18 @@
 """Answer a question from retrieved excerpts, with citations to exact pages.
 
-Two backends share one interface:
+Three backends share one interface:
 - `ClaudeGenerator` uses the Claude API's native citations: each excerpt is sent as a
   document block, and the API returns which excerpt (hence which page) backs each
   sentence. Citations come from the API, not from parsing the model's text.
-- `OllamaGenerator` runs a local model for free; it is asked to cite excerpts as [n].
-  A local model tends to over-cite, so each citation is checked: an excerpt that does not
-  contain any figure of the answer is dropped, and the quote shown is the passage of the
-  excerpt that holds the answer's figures.
+- `MistralGenerator` (Mistral API) and `OllamaGenerator` (local model, free) are asked to
+  cite excerpts as [n]. Models tend to over-cite, so each citation is checked: an excerpt
+  that does not contain any figure of the answer is dropped, and the quote shown is the
+  passage of the excerpt that holds the answer's figures.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -22,7 +23,18 @@ from finrag.numbers import key_figures, numbers_match, parse_numbers
 from finrag.pricing import cost_usd
 
 DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_MODELS = {  # backend -> default model
+    "claude": DEFAULT_MODEL,
+    "mistral": "mistral-large-4-0",
+    "ollama": "gpt-oss:20b",
+}
 NOT_FOUND = "NOT_FOUND"
+
+# Ollama gives every model a short context window (4,096 tokens) unless told otherwise.
+# Eight excerpts already take ~3,000 tokens, so a reasoning model such as gpt-oss ran out
+# of room mid-reasoning and returned an empty answer. 8,192 leaves room to reason and
+# still fits a 24B model in 24 GB of memory.
+OLLAMA_OPTIONS = {"temperature": 0, "num_ctx": 8192}
 
 # Models that support server-side refusal fallbacks (re-run on another model inside
 # the same call if a safety classifier declines).
@@ -61,6 +73,10 @@ class Answer:
     @property
     def cited_pages(self) -> set[tuple[str, int]]:
         return {(c.chunk_id.split(":")[0], c.page) for c in self.citations}
+
+
+class MissingKeyError(RuntimeError):
+    """The API key of a hosted backend is not set."""
 
 
 class Generator(Protocol):
@@ -192,26 +208,112 @@ def best_quote(text: str, answer: str, width: int = 24) -> str:
     return before + " ".join(words[best : best + width]) + after
 
 
-class OllamaGenerator:
-    """Local, free, private. Needs `pip install finrag[local]` and a running Ollama."""
+def numbered_prompt(question: str, hits: list[Hit]) -> str:
+    """Excerpts numbered [1]..[n], for backends without native citations."""
+    excerpts = "\n\n".join(
+        f"[{i}] {hit.chunk.label}\n{hit.chunk.text}" for i, hit in enumerate(hits, start=1)
+    )
+    return (
+        f"Excerpts:\n\n{excerpts}\n\nQuestion: {question}\n\n"
+        "Cite the excerpts you use with their number in brackets, e.g. [2]."
+    )
 
-    def __init__(self, model: str = "gpt-oss:20b", host: str | None = None, client=None) -> None:
+
+def cite_from_markers(raw: str, hits: list[Hit]) -> tuple[str, list[Citation]]:
+    """Turn the [n] markers written by a model into checked citations.
+
+    A citation is kept only if the excerpt exists and contains a figure of the answer
+    (when the answer has figures). Markers are then renumbered 1..n in order of first
+    citation, the same convention as ClaudeGenerator.
+    """
+    raw = re.sub(r"【(\d+)[^】]*】", r"[\1]", raw)  # gpt-oss style markers
+    raw = re.sub(r"\]\s*[/,;]\s*\[", "] [", raw)  # "[1] / [2]" -> "[1] [2]"
+    figures = key_figures(raw)
+    citations: list[Citation] = []
+    renumber: dict[int, int] = {}
+
+    def replace(match: re.Match) -> str:
+        i = int(match.group(1)) - 1
+        if not 0 <= i < len(hits):
+            return ""  # hallucinated excerpt number
+        chunk = hits[i].chunk
+        if figures and not _contains_any(chunk.text, figures):
+            return ""  # cited excerpt does not back the figures
+        if i not in renumber:
+            renumber[i] = len(renumber) + 1
+            quote = best_quote(chunk.text, raw)
+            citations.append(Citation(chunk.id, chunk.company, chunk.page, quote))
+        return f"[{renumber[i]}]"
+
+    text = re.sub(r"\[(\d+)\]", replace, raw).strip()
+    text = re.sub(r"\s+([.,;])", r"\1", re.sub(r"[ \t]{2,}", " ", text))
+    return text, citations
+
+
+class MistralGenerator:
+    """Mistral API (La Plateforme). Needs `uv sync --extra mistral` and MISTRAL_API_KEY."""
+
+    def __init__(self, model: str = DEFAULT_MODELS["mistral"], client=None) -> None:
+        if client is None:
+            api_key = os.environ.get("MISTRAL_API_KEY")
+            if not api_key:
+                raise MissingKeyError("MISTRAL_API_KEY is not set")
+            from mistralai.client import Mistral
+
+            client = Mistral(api_key=api_key)
+        self.client = client
+        self.model = model
+
+    @staticmethod
+    def _text(content) -> str:
+        """Message content is a string, or a list of chunks (text, thinking, ...)."""
+        if isinstance(content, str):
+            return content
+        return "".join(c.text for c in content or [] if getattr(c, "type", "") == "text")
+
+    def answer(self, question: str, hits: list[Hit]) -> Answer:
+        if not hits:
+            return Answer(text=NOT_FOUND, not_found=True, model=self.model)
+
+        start = time.perf_counter()
+        response = self.client.chat.complete(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": numbered_prompt(question, hits)},
+            ],
+            temperature=0,
+        )
+        latency = time.perf_counter() - start
+
+        text, citations = cite_from_markers(self._text(response.choices[0].message.content), hits)
+        model = response.model or self.model
+        tokens_in = response.usage.prompt_tokens or 0
+        tokens_out = response.usage.completion_tokens or 0
+        return Answer(
+            text=text,
+            citations=citations,
+            not_found=_is_not_found(text),
+            model=model,
+            input_tokens=tokens_in,
+            output_tokens=tokens_out,
+            cost_usd=cost_usd(model, tokens_in, tokens_out),
+            latency_s=latency,
+        )
+
+
+class OllamaGenerator:
+    """Local, free, private. Needs `uv sync --extra local` and a running Ollama."""
+
+    def __init__(
+        self, model: str = DEFAULT_MODELS["ollama"], host: str | None = None, client=None
+    ) -> None:
         if client is None:
             import ollama
 
             client = ollama.Client(host=host)
         self.client = client
         self.model = model
-
-    @staticmethod
-    def _prompt(question: str, hits: list[Hit]) -> str:
-        excerpts = "\n\n".join(
-            f"[{i}] {hit.chunk.label}\n{hit.chunk.text}" for i, hit in enumerate(hits, start=1)
-        )
-        return (
-            f"Excerpts:\n\n{excerpts}\n\nQuestion: {question}\n\n"
-            "Cite the excerpts you use with their number in brackets, e.g. [2]."
-        )
 
     def answer(self, question: str, hits: list[Hit]) -> Answer:
         if not hits:
@@ -222,36 +324,13 @@ class OllamaGenerator:
             model=self.model,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": self._prompt(question, hits)},
+                {"role": "user", "content": numbered_prompt(question, hits)},
             ],
-            options={"temperature": 0},
+            options=OLLAMA_OPTIONS,
         )
         latency = time.perf_counter() - start
 
-        # The model cites excerpt numbers. Keep a citation only if the excerpt exists and
-        # contains a figure of the answer (when the answer has figures), then renumber the
-        # markers 1..n in order of first citation (same convention as ClaudeGenerator).
-        raw = re.sub(r"【(\d+)[^】]*】", r"[\1]", response.message.content)  # gpt-oss style
-        raw = re.sub(r"\]\s*[/,;]\s*\[", "] [", raw)  # "[1] / [2]" -> "[1] [2]"
-        figures = key_figures(raw)
-        citations: list[Citation] = []
-        renumber: dict[int, int] = {}
-
-        def replace(match: re.Match) -> str:
-            i = int(match.group(1)) - 1
-            if not 0 <= i < len(hits):
-                return ""  # hallucinated excerpt number
-            chunk = hits[i].chunk
-            if figures and not _contains_any(chunk.text, figures):
-                return ""  # cited excerpt does not back the figures
-            if i not in renumber:
-                renumber[i] = len(renumber) + 1
-                quote = best_quote(chunk.text, raw)
-                citations.append(Citation(chunk.id, chunk.company, chunk.page, quote))
-            return f"[{renumber[i]}]"
-
-        text = re.sub(r"\[(\d+)\]", replace, raw).strip()
-        text = re.sub(r"\s+([.,;])", r"\1", re.sub(r"[ \t]{2,}", " ", text))
+        text, citations = cite_from_markers(response.message.content, hits)
         return Answer(
             text=text,
             citations=citations,
@@ -265,8 +344,11 @@ class OllamaGenerator:
 
 
 def make_generator(backend: str = "claude", model: str | None = None, effort: str = "medium"):
+    if backend not in DEFAULT_MODELS:
+        raise ValueError(f"Unknown backend: {backend!r} (expected one of {list(DEFAULT_MODELS)})")
+    model = model or DEFAULT_MODELS[backend]
     if backend == "claude":
-        return ClaudeGenerator(model=model or DEFAULT_MODEL, effort=effort)
-    if backend == "ollama":
-        return OllamaGenerator(model=model or "gpt-oss:20b")
-    raise ValueError(f"Unknown backend: {backend!r} (expected 'claude' or 'ollama')")
+        return ClaudeGenerator(model=model, effort=effort)
+    if backend == "mistral":
+        return MistralGenerator(model=model)
+    return OllamaGenerator(model=model)

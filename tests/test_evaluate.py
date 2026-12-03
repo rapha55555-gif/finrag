@@ -7,12 +7,11 @@ from finrag.evaluate import (
     format_summary,
     grade,
     load_items,
-    numbers_match,
-    parse_numbers,
     run_eval,
     summarize,
 )
 from finrag.generate import Answer, Citation
+from finrag.numbers import numbers_match, parse_numbers
 from finrag.pipeline import RAG
 
 
@@ -83,6 +82,22 @@ def test_grade_unanswerable(index):
     assert run_one(index, item, "Le cours est de 42 €.").correct is False  # hallucination
 
 
+def test_grade_accepts_a_more_precise_figure_that_rounds_to_the_reference(index):
+    item = REVENUE.model_copy(update={"numbers": [1.2]})  # reference: "1,2 milliard"
+    assert run_one(index, item, "Il s'élève à 1 234,5 millions d'euros.").correct is True
+
+
+def test_empty_answer_is_wrong_but_not_a_hallucination(index):
+    trap = EvalItem(id="q2", question="Quel est le cours de bourse ?", unanswerable=True)
+    rows = run_eval(RAG(index, StaticGenerator("")), [REVENUE, trap], progress=False)
+    assert [r.correct for r in rows] == [False, False]
+    assert all(r.empty for r in rows)
+    summary = summarize(rows)
+    assert summary["hallucination_rate"] == 0.0
+    assert summary["empty_answers"] == 2
+    assert "2 empty answer(s)" in format_summary(summary)
+
+
 def test_summary_and_report(index, tmp_path):
     items = [
         REVENUE,
@@ -101,3 +116,11 @@ def test_load_items_skips_unverified(tmp_path):
     path.write_text("\n".join(json.dumps(r) for r in rows))
     assert [i.id for i in load_items(path)] == ["a"]
     assert len(load_items(path, only_verified=False)) == 2
+
+
+def test_cost_uses_the_model_family_price():
+    from finrag.pricing import cost_usd
+
+    assert cost_usd("mistral-small-4-0-26-03", 1_000_000, 0) == 0.15
+    assert cost_usd("claude-haiku-5-5", 0, 1_000_000) == 0.50
+    assert cost_usd("gpt-oss:20b", 1_000_000, 1_000_000) == 0.0  # local model

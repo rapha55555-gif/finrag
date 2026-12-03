@@ -1,11 +1,14 @@
 """Evaluation harness: is the answer right, is it grounded, what did it cost?
 
 Grading is deterministic (no LLM judge), so a score can be reproduced and audited:
-- numbers: every expected figure must appear in the answer (1% tolerance, any scale:
-  "1 234,5 M€" matches 1.2345 billion);
+- numbers: every expected figure must appear in the answer, at any unit scale, within
+  1% ("1 234,5 M€" matches 1.2345 billion) or written more precisely and rounding to it
+  ("2 558 M$" matches a reference of "2,6 G$");
 - keywords: every expected keyword must appear (case and accents ignored);
 - unanswerable questions: the only correct answer is to abstain (NOT_FOUND). Answering
-  them anyway is counted as a hallucination.
+  them anyway is counted as a hallucination;
+- an empty answer (the model was cut off or failed) is wrong, but it is not a
+  hallucination: nothing was made up. Empty answers are counted separately.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from finrag.numbers import normalize_text, numbers_match, parse_numbers
+from finrag.numbers import answer_has_figures, normalize_text
 from finrag.pipeline import RAG, RagResult
 
 
@@ -51,6 +54,7 @@ class Graded:
     answer: str
     correct: bool | None  # None = no automatic criterion, needs a human
     abstained: bool
+    empty: bool  # no answer at all: the model was cut off or failed
     unanswerable: bool
     retrieval_hit: bool | None  # a gold page was among the retrieved excerpts
     citation_hit: bool | None  # the answer cited a gold page
@@ -68,15 +72,16 @@ def _page_hit(pairs: set[tuple[str, int]], item: EvalItem) -> bool | None:
 
 def grade(item: EvalItem, result: RagResult) -> Graded:
     answer = result.answer
+    empty = not answer.text.strip()
     if item.unanswerable:
         correct: bool | None = answer.not_found
-    elif answer.not_found or answer.refused:
+    elif answer.not_found or answer.refused or empty:
         correct = False
     elif not item.numbers and not item.keywords:
         correct = None
     else:
         text = normalize_text(answer.text)
-        correct = numbers_match(item.numbers, parse_numbers(answer.text)) and all(
+        correct = answer_has_figures(item.numbers, answer.text) and all(
             normalize_text(kw) in text for kw in item.keywords
         )
 
@@ -89,6 +94,7 @@ def grade(item: EvalItem, result: RagResult) -> Graded:
         answer=answer.text,
         correct=correct,
         abstained=answer.not_found,
+        empty=empty,
         unanswerable=item.unanswerable,
         retrieval_hit=_page_hit(retrieved, item),
         citation_hit=_page_hit(cited, item) if not answer.not_found else None,
@@ -123,10 +129,11 @@ def summarize(rows: list[Graded]) -> dict:
         "questions": len(rows),
         "accuracy": _rate([r.correct for r in rows]),
         "accuracy_answerable": _rate([r.correct for r in answerable]),
-        "hallucination_rate": _rate([not r.abstained for r in unanswerable]),
+        "hallucination_rate": _rate([not (r.abstained or r.empty) for r in unanswerable]),
         "false_abstention_rate": _rate([r.abstained for r in answerable]),
         "retrieval_hit_rate": _rate([r.retrieval_hit for r in answerable]),
         "citation_accuracy": _rate([r.citation_hit for r in answerable]),
+        "empty_answers": sum(r.empty for r in rows),
         "needs_human_review": sum(r.correct is None for r in rows),
         "mean_cost_usd": statistics.fmean(r.cost_usd for r in rows) if rows else 0.0,
         "total_cost_usd": sum(r.cost_usd for r in rows),
@@ -143,7 +150,7 @@ SUMMARY_LABELS = {
     "retrieval_hit_rate": "Retrieval hit rate (gold page in top-k)",
     "citation_accuracy": "Citation accuracy (gold page cited)",
     "mean_cost_usd": "Mean cost per question (USD)",
-    "median_latency_s": "Median latency (s)",
+    "median_latency_s": "Median latency",
 }
 
 
@@ -155,18 +162,48 @@ def format_summary(summary: dict) -> str:
         "|---|---|",
     ]
     for key, label in SUMMARY_LABELS.items():
-        value = summary[key]
-        if value is None:
-            shown = "n/a"
-        elif key.endswith("_usd"):
-            shown = f"${value:.4f}"
-        elif key.endswith("_s"):
-            shown = f"{value:.1f}"
-        else:
-            shown = f"{value:.1%}"
-        lines.append(f"| {label} | {shown} |")
+        lines.append(f"| {label} | {_shown(key, summary[key])} |")
+    if summary["empty_answers"]:
+        lines.append(
+            f"\n{summary['empty_answers']} empty answer(s): the model was cut off or failed. "
+            "Counted as wrong, not as hallucinations."
+        )
     if summary["needs_human_review"]:
         lines.append(f"\n{summary['needs_human_review']} answer(s) have no automatic criterion.")
+    return "\n".join(lines)
+
+
+COMPARISON_COLUMNS = {
+    "accuracy": "Accuracy",
+    "hallucination_rate": "Hallucination rate",
+    "citation_accuracy": "Citation accuracy",
+    "empty_answers": "Empty answers",
+    "mean_cost_usd": "Cost / question",
+    "median_latency_s": "Median latency",
+}
+
+
+def _shown(key: str, value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    if key == "empty_answers":
+        return str(value)
+    if key.endswith("_usd"):
+        return f"${value:.4f}"
+    if key.endswith("_s"):
+        return f"{value:.1f} s"
+    return f"{value:.1%}"
+
+
+def format_comparison(summaries: dict[str, dict]) -> str:
+    """One row per configuration, on the same questions: the benchmark table."""
+    lines = [
+        "| Configuration | Questions | " + " | ".join(COMPARISON_COLUMNS.values()) + " |",
+        "|---|---|" + "---|" * len(COMPARISON_COLUMNS),
+    ]
+    for label, summary in summaries.items():
+        cells = [_shown(key, summary[key]) for key in COMPARISON_COLUMNS]
+        lines.append(f"| `{label}` | {summary['questions']} | " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
 

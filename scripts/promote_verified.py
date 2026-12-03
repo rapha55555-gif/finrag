@@ -30,7 +30,12 @@ def main() -> None:
 
     drafts, questions = read(args.drafts), read(args.questions)
     known = {q["id"] for q in questions}
-    verified = [d for d in drafts if d.get("verified") is True and d["id"] not in known]
+    # Reviewer notes are working notes: they stay out of the evaluation set.
+    verified = [
+        {key: value for key, value in d.items() if key != "review_note"}
+        for d in drafts
+        if d.get("verified") is True and d["id"] not in known
+    ]
     write(args.questions, questions + verified)
     write(args.drafts, [d for d in drafts if d.get("verified") is not True])
     total = len(questions) + len(verified)

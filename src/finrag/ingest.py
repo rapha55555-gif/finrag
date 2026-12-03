@@ -11,7 +11,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from pypdf import PdfReader
+from pypdf import PageObject, PdfReader
 
 DEFAULT_CHUNK_WORDS = 220
 DEFAULT_OVERLAP_WORDS = 40
@@ -58,9 +58,37 @@ def clean_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def is_spread_half(page: PageObject) -> bool:
+    """Some reports (AXA's, for one) store each page as the left or right half of a
+    two-page spread: the page shows only its crop box, but its content is the whole spread."""
+    return float(page.mediabox.width) > 1.5 * float(page.cropbox.width)
+
+
+def visible_text(page: PageObject, margin: float = 2.0) -> str:
+    """Text drawn inside the page's crop box only, i.e. what a PDF viewer shows."""
+    box = page.cropbox
+    left, bottom, right, top = (float(v) for v in (box.left, box.bottom, box.right, box.top))
+    parts: list[str] = []
+
+    def keep(text, cm, tm, font_dict, font_size):
+        # Position of the text in page space: text matrix x current transformation matrix
+        x = tm[4] * cm[0] + tm[5] * cm[2] + cm[4]
+        y = tm[4] * cm[1] + tm[5] * cm[3] + cm[5]
+        if left - margin <= x <= right + margin and bottom - margin <= y <= top + margin:
+            parts.append(text)
+
+    page.extract_text(visitor_text=keep)
+    return "".join(parts)
+
+
 def extract_pages(pdf_path: Path) -> list[str]:
+    """One string per page. For a half of a two-page spread, only the visible half is kept,
+    otherwise every passage would be attributed to both pages of the spread."""
     reader = PdfReader(pdf_path)
-    return [clean_text(page.extract_text() or "") for page in reader.pages]
+    return [
+        clean_text((visible_text(page) if is_spread_half(page) else page.extract_text()) or "")
+        for page in reader.pages
+    ]
 
 
 def split_words(text: str, size: int, overlap: int) -> list[str]:

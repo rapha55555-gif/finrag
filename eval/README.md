@@ -37,3 +37,17 @@ Aim for about 100 questions: roughly 80 answerable (figures, text, multi-page) a
 An eval set is only as good as its answers.
 
 `example.jsonl` runs against the fictional report used in the tests (`tests/conftest.py`).
+
+## Running the benchmark
+
+```bash
+cp .env.example .env            # add ANTHROPIC_API_KEY and MISTRAL_API_KEY
+uv sync --extra mistral --extra local
+uv run --env-file .env finrag compare eval/questions.jsonl
+```
+
+Every model answers the same verified questions. The table is written to
+`results/benchmark/comparison.md`, with one folder of detailed answers per model. A model
+whose key is missing is skipped and listed as not run, so a partial benchmark is still
+usable. To limit the cost of a first run, add `--limit 10` or choose the models with
+`--configs mistral:mistral-small-latest claude:claude-haiku-5-5 ollama:gpt-oss:20b`.

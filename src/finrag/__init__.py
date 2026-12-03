@@ -1,6 +1,12 @@
 """finrag: question answering over annual reports, with page-level citations."""
 
-from finrag.generate import Answer, ClaudeGenerator, OllamaGenerator, make_generator
+from finrag.generate import (
+    Answer,
+    ClaudeGenerator,
+    MistralGenerator,
+    OllamaGenerator,
+    make_generator,
+)
 from finrag.index import HybridIndex
 from finrag.ingest import Chunk, ingest_dir, ingest_pdf
 from finrag.pipeline import RAG, RagResult
@@ -11,6 +17,7 @@ __all__ = [
     "Chunk",
     "ClaudeGenerator",
     "HybridIndex",
+    "MistralGenerator",
     "OllamaGenerator",
     "RagResult",
     "ingest_dir",
