@@ -1,16 +1,19 @@
 """Hybrid retrieval: BM25 keyword search, optionally fused with dense embeddings.
 
-BM25 is strong on financial reports (exact line items, tickers, years). Dense
-embeddings help with paraphrases ("revenue" vs "chiffre d'affaires"). The two
-rankings are merged with Reciprocal Rank Fusion, which needs no score tuning.
+BM25 is strong on financial reports (exact line items, segment names, years). Dense
+embeddings match on meaning: they find the one sentence that states the group's revenue
+among hundreds of pages that merely repeat "chiffre d'affaires". The two rankings are
+interleaved (see `HybridIndex.search`), which has no weight to tune.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 from typing import Protocol
 
@@ -19,7 +22,8 @@ from rank_bm25 import BM25Okapi
 
 from finrag.ingest import Chunk, load_chunks, save_chunks
 
-RRF_K = 60
+# Local multilingual embedding model served by Ollama (`ollama pull bge-m3`, 1.2 GB).
+DEFAULT_EMBEDDER = "ollama:bge-m3"
 
 STOPWORDS = frozenset(
     [
@@ -96,14 +100,48 @@ class Embedder(Protocol):
     def embed_query(self, text: str) -> np.ndarray: ...
 
 
+class OllamaEmbedder:
+    """Embeddings from a local Ollama model: free, private, and no extra Python dependency
+    beyond `uv sync --extra local`. Vectors are L2-normalised, so a dot product is a cosine."""
+
+    def __init__(
+        self, model: str = "bge-m3", host: str | None = None, client=None, batch: int = 32
+    ) -> None:
+        if client is None:
+            import ollama
+
+            client = ollama.Client(host=host)
+        self.client = client
+        self.model = model
+        self.batch = batch
+        self.name = f"ollama:{model}"
+
+    def _embed(self, texts: list[str], progress: bool = False) -> np.ndarray:
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), self.batch):
+            batch = texts[start : start + self.batch]
+            vectors += self.client.embed(model=self.model, input=batch)["embeddings"]
+            if progress and (len(vectors) % (self.batch * 25) == 0 or len(vectors) == len(texts)):
+                print(f"embedded {len(vectors)}/{len(texts)} chunks", file=sys.stderr, flush=True)
+        array = np.asarray(vectors, dtype=np.float32)
+        return array / np.linalg.norm(array, axis=1, keepdims=True)
+
+    def embed_passages(self, texts: list[str]) -> np.ndarray:
+        return self._embed(texts, progress=True)
+
+    def embed_query(self, text: str) -> np.ndarray:
+        return self._embed([text])[0]
+
+
 class SentenceTransformerEmbedder:
-    """Multilingual E5 (French + English). Needs `pip install sentence-transformers`;
+    """Multilingual E5 (French + English). Needs `uv sync --extra dense` (PyTorch);
     the model weights are downloaded on first use."""
 
     def __init__(self, model_name: str = "intfloat/multilingual-e5-small") -> None:
         from sentence_transformers import SentenceTransformer
 
         self.model = SentenceTransformer(model_name)
+        self.name = f"st:{model_name}"
 
     def embed_passages(self, texts: list[str]) -> np.ndarray:
         return self.model.encode(
@@ -114,16 +152,26 @@ class SentenceTransformerEmbedder:
         return self.model.encode([f"query: {text}"], normalize_embeddings=True)[0]
 
 
+def make_embedder(spec: str = DEFAULT_EMBEDDER) -> Embedder:
+    """`ollama:<model>` (local Ollama, the default) or `st:<model>` (sentence-transformers)."""
+    kind, _, model = spec.partition(":")
+    if kind == "ollama" and model:
+        return OllamaEmbedder(model)
+    if kind == "st" and model:
+        return SentenceTransformerEmbedder(model)
+    raise ValueError(f"Unknown embedder {spec!r}: use ollama:<model> or st:<model>")
+
+
 @dataclass(frozen=True)
 class Hit:
     chunk: Chunk
-    score: float  # fused RRF score (higher is better)
+    score: float  # 1 / best rank in any search (1.0 = first result of a search)
     rank: int  # 1-based
 
 
-def _ranks(scores: np.ndarray, allowed: np.ndarray) -> dict[int, int]:
-    order = [i for i in np.argsort(-scores, kind="stable") if allowed[i]]
-    return {int(i): rank for rank, i in enumerate(order, start=1)}
+def _order(scores: np.ndarray, allowed: np.ndarray) -> list[int]:
+    """Allowed chunk indices, best score first."""
+    return [int(i) for i in np.argsort(-scores, kind="stable") if allowed[i]]
 
 
 class HybridIndex:
@@ -161,32 +209,67 @@ class HybridIndex:
             return []
 
         bm25_scores = np.asarray(self._bm25.get_scores(tokenize(query)))
-        rankings = [_ranks(bm25_scores, allowed & (bm25_scores > 0))]  # no keyword match, no rank
+        rankings = [_order(bm25_scores, allowed & (bm25_scores > 0))]  # no keyword match, no rank
         if self.uses_dense:
             query_vector = self.embedder.embed_query(query)
-            rankings.append(_ranks(self.embeddings @ query_vector, allowed))
+            rankings.append(_order(self.embeddings @ query_vector, allowed))
 
-        fused: dict[int, float] = {}
-        for ranking in rankings:
-            for i, rank in ranking.items():
-                fused[i] = fused.get(i, 0.0) + 1.0 / (RRF_K + rank)
-
-        best = sorted(fused.items(), key=lambda item: -item[1])[:k]
-        return [Hit(self.chunks[i], score, rank) for rank, (i, score) in enumerate(best, start=1)]
+        # Interleave: each search contributes its next best chunk in turn. BM25 and embeddings
+        # fail on different questions (an exact segment name vs a generic "revenue"), so each
+        # one's top result must survive the fusion. Reciprocal Rank Fusion (k=60) favoured
+        # chunks both rank as merely good, and pushed out a page BM25 ranked first.
+        best: dict[int, int] = {}  # chunk -> depth at which a search first returned it
+        for depth, tier in enumerate(zip_longest(*rankings), start=1):
+            for i in tier:
+                if i is not None and i not in best:
+                    best[i] = depth
+            if len(best) >= k:
+                break
+        top = list(best.items())[:k]
+        return [Hit(self.chunks[i], 1.0 / d, rank) for rank, (i, d) in enumerate(top, start=1)]
 
     # --- persistence (plain JSONL + .npy: no pickle, safe to share) -------------------
 
     def save(self, index_dir: Path) -> None:
         index_dir.mkdir(parents=True, exist_ok=True)
         save_chunks(self.chunks, index_dir / "chunks.jsonl")
+        emb_path = index_dir / "embeddings.npy"
         if self.embeddings is not None:
-            np.save(index_dir / "embeddings.npy", self.embeddings)
-        meta = {"chunks": len(self.chunks), "dense": self.embeddings is not None}
+            np.save(emb_path, self.embeddings)
+        elif emb_path.exists():
+            emb_path.unlink()  # stale vectors from an older index would not match the chunks
+        meta = {
+            "chunks": len(self.chunks),
+            "dense": self.embeddings is not None,
+            # The query must be embedded by the same model as the chunks: record which one.
+            "embedder": getattr(self.embedder, "name", None)
+            if self.embeddings is not None
+            else None,
+        }
         (index_dir / "meta.json").write_text(json.dumps(meta, indent=2))
 
     @classmethod
-    def load(cls, index_dir: Path, embedder: Embedder | None = None) -> HybridIndex:
+    def load(
+        cls, index_dir: Path, embedder: Embedder | None = None, dense: bool = True
+    ) -> HybridIndex:
+        """Load an index. If it was built with embeddings, search is hybrid and the query is
+        embedded by the model recorded at build time; `dense=False` keeps BM25 only."""
         chunks = list(load_chunks(index_dir / "chunks.jsonl"))
         emb_path = index_dir / "embeddings.npy"
-        embeddings = np.load(emb_path) if emb_path.exists() and embedder else None
-        return cls(chunks, embeddings, embedder)
+        if not dense or not emb_path.exists():
+            return cls(chunks)
+        if embedder is None:
+            meta_path = index_dir / "meta.json"
+            meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+            if not meta.get("embedder"):
+                return cls(chunks)  # vectors of unknown origin: safer to ignore them
+            try:
+                embedder = make_embedder(meta["embedder"])
+            except ImportError as exc:  # e.g. the Docker image has no `ollama` package
+                print(
+                    f"warning: cannot load the embedder {meta['embedder']} ({exc.name} is not "
+                    "installed): keyword search only",
+                    file=sys.stderr,
+                )
+                return cls(chunks)
+        return cls(chunks, np.load(emb_path), embedder)

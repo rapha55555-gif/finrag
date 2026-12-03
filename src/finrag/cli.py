@@ -15,7 +15,7 @@ from finrag.evaluate import (
     write_report,
 )
 from finrag.generate import DEFAULT_MODELS, MissingKeyError, make_generator
-from finrag.index import HybridIndex, SentenceTransformerEmbedder
+from finrag.index import DEFAULT_EMBEDDER, HybridIndex, make_embedder
 from finrag.ingest import ingest_dir
 from finrag.pipeline import RAG
 
@@ -34,8 +34,7 @@ KEY_HELP = {
 
 
 def _load_index(args: argparse.Namespace) -> HybridIndex:
-    embedder = SentenceTransformerEmbedder() if args.dense else None
-    return HybridIndex.load(args.index, embedder=embedder)
+    return HybridIndex.load(args.index, dense=not args.bm25_only)
 
 
 def _load_rag(args: argparse.Namespace) -> RAG:
@@ -60,11 +59,12 @@ def _auth_problem(exc: Exception) -> str | None:
 
 def cmd_ingest(args: argparse.Namespace) -> None:
     chunks = ingest_dir(args.raw)
-    embedder = SentenceTransformerEmbedder() if args.dense else None
+    embedder = make_embedder(args.dense) if args.dense else None
     index = HybridIndex.build(chunks, embedder=embedder)
     index.save(args.index)
     docs = len({c.doc_id for c in chunks})
-    print(f"Indexed {len(chunks)} chunks from {docs} document(s) into {args.index}")
+    mode = f"hybrid, embeddings from {args.dense}" if args.dense else "BM25 only"
+    print(f"Indexed {len(chunks)} chunks from {docs} document(s) into {args.index} ({mode})")
 
 
 def cmd_ask(args: argparse.Namespace) -> None:
@@ -141,7 +141,13 @@ def main(argv: list[str] | None = None) -> None:
 
     def add_common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--index", type=Path, default=DEFAULT_INDEX)
-        p.add_argument("--dense", action="store_true", help="add dense embeddings (hybrid)")
+
+    def add_search(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--bm25-only",
+            action="store_true",
+            help="keyword search only, even if the index has embeddings",
+        )
 
     def add_generation(p: argparse.ArgumentParser, single: bool = True) -> None:
         if single:
@@ -158,6 +164,14 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("ingest", help="parse PDFs and build the index")
     p.add_argument("--raw", type=Path, default=DEFAULT_RAW)
+    p.add_argument(
+        "--dense",
+        nargs="?",
+        const=DEFAULT_EMBEDDER,
+        metavar="EMBEDDER",
+        help=f"also embed the chunks for hybrid search (default: {DEFAULT_EMBEDDER}, "
+        "run `ollama pull bge-m3` first; or st:<sentence-transformers model>)",
+    )
     add_common(p)
     p.set_defaults(func=cmd_ingest)
 
@@ -165,12 +179,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("question")
     p.add_argument("--company", help="restrict retrieval to one company")
     add_common(p)
+    add_search(p)
     add_generation(p)
     p.set_defaults(func=cmd_ask)
 
     p = sub.add_parser("eval", help="run the evaluation set with one model")
     add_questions(p, "results/latest")
     add_common(p)
+    add_search(p)
     add_generation(p)
     p.set_defaults(func=cmd_eval)
 
@@ -184,6 +200,7 @@ def main(argv: list[str] | None = None) -> None:
         help=f"default: {' '.join(DEFAULT_CONFIGS)}",
     )
     add_common(p)
+    add_search(p)
     add_generation(p, single=False)
     p.set_defaults(func=cmd_compare)
 

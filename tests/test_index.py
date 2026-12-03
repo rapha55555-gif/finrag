@@ -56,3 +56,87 @@ def test_dense_ranking_is_fused(chunks):
     index = HybridIndex.build(chunks, embedder=FakeEmbedder())
     hits = index.search("personnel", k=2)  # no keyword match: only the dense ranking speaks
     assert hits and "salariés" in hits[0].chunk.text
+
+
+class FakeOllamaClient:
+    """Stands in for `ollama.Client`: one vector per text, deliberately not normalised."""
+
+    def __init__(self):
+        self.calls = []
+
+    def embed(self, model, input):
+        self.calls.append(list(input))
+        return {"embeddings": [[float(len(t)), 1.0, 0.0] for t in input]}
+
+
+def test_ollama_embedder_batches_and_normalises():
+    import numpy as np
+
+    from finrag.index import OllamaEmbedder
+
+    client = FakeOllamaClient()
+    embedder = OllamaEmbedder("bge-m3", client=client, batch=2)
+    vectors = embedder.embed_passages(["a", "bb", "ccc", "dddd", "eeeee"])
+    assert [len(call) for call in client.calls] == [2, 2, 1]
+    assert vectors.shape == (5, 3)
+    assert np.allclose(np.linalg.norm(vectors, axis=1), 1.0)
+    assert embedder.embed_query("q").shape == (3,)
+    assert embedder.name == "ollama:bge-m3"
+
+
+class NamedFakeEmbedder(FakeEmbedder):
+    name = "fake:test"
+
+
+def test_index_remembers_its_embedder(chunks, tmp_path):
+    import json
+
+    HybridIndex.build(chunks, embedder=NamedFakeEmbedder()).save(tmp_path)
+    assert json.loads((tmp_path / "meta.json").read_text())["embedder"] == "fake:test"
+    assert HybridIndex.load(tmp_path, embedder=NamedFakeEmbedder()).uses_dense
+    assert not HybridIndex.load(tmp_path, embedder=NamedFakeEmbedder(), dense=False).uses_dense
+
+
+def test_vectors_of_unknown_origin_are_ignored(chunks, tmp_path):
+    HybridIndex.build(chunks, embedder=FakeEmbedder()).save(tmp_path)  # no `name`
+    assert not HybridIndex.load(tmp_path).uses_dense
+
+
+def test_rebuilding_without_embeddings_removes_stale_vectors(chunks, tmp_path):
+    HybridIndex.build(chunks, embedder=NamedFakeEmbedder()).save(tmp_path)
+    HybridIndex.build(chunks).save(tmp_path)
+    assert not (tmp_path / "embeddings.npy").exists()
+
+
+def test_make_embedder_rejects_unknown_specs():
+    import pytest
+
+    from finrag.index import make_embedder
+
+    for spec in ("bge-m3", "ollama:", "openai:text-embedding-3"):
+        with pytest.raises(ValueError):
+            make_embedder(spec)
+
+
+def test_each_search_keeps_its_best_result(chunks):
+    """Interleaving: BM25's first hit and the embeddings' first hit both make the top 2."""
+    index = HybridIndex.build(chunks, embedder=FakeEmbedder())
+    keywords_first = HybridIndex.build(chunks).search("émissions gaz effet serre", k=1)[0]
+    hits = index.search("émissions gaz effet serre", k=2)
+    assert keywords_first.chunk.id in [h.chunk.id for h in hits]
+    assert any("salariés" in h.chunk.text for h in hits)  # the embeddings' favourite
+    assert [h.score for h in hits] == [1.0, 1.0]
+
+
+def test_missing_embedder_package_falls_back_to_keywords(chunks, tmp_path, monkeypatch):
+    import finrag.index as index_module
+
+    HybridIndex.build(chunks, embedder=NamedFakeEmbedder()).save(tmp_path)
+
+    def no_package(spec):
+        raise ImportError("No module named 'ollama'", name="ollama")
+
+    monkeypatch.setattr(index_module, "make_embedder", no_package)
+    loaded = HybridIndex.load(tmp_path)
+    assert not loaded.uses_dense
+    assert loaded.search("effectifs salariés")
