@@ -136,8 +136,8 @@ def draw(summaries: list[dict], questions: int, traps: int, theme_name: str) -> 
         text(
             28,
             80,
-            "Hybrid search (keywords + bge-m3 embeddings). Both models run locally with Ollama "
-            "on an Apple M4 Pro (24 GB), at no cost.",
+            "Hybrid search (keywords + bge-m3 embeddings) with neighbouring excerpts. "
+            "Run locally with Ollama on an Apple M4 Pro, at no cost.",
             12,
             t["ink2"],
         ),
