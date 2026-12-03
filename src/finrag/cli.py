@@ -15,7 +15,7 @@ from finrag.evaluate import (
     write_report,
 )
 from finrag.generate import DEFAULT_MODELS, MissingKeyError, make_generator
-from finrag.index import DEFAULT_EMBEDDER, HybridIndex, make_embedder
+from finrag.index import DEFAULT_EMBEDDER, DEFAULT_NEIGHBOURS, HybridIndex, make_embedder
 from finrag.ingest import ingest_dir
 from finrag.pipeline import RAG
 
@@ -39,7 +39,7 @@ def _load_index(args: argparse.Namespace) -> HybridIndex:
 
 def _load_rag(args: argparse.Namespace) -> RAG:
     generator = make_generator(args.backend, args.model, args.effort)
-    return RAG(_load_index(args), generator, top_k=args.top_k)
+    return RAG(_load_index(args), generator, top_k=args.top_k, neighbours=args.neighbours)
 
 
 def _auth_problem(exc: Exception) -> str | None:
@@ -110,7 +110,8 @@ def cmd_compare(args: argparse.Namespace) -> None:
         print(f"\n== {config} ==", flush=True)
         try:
             generator = make_generator(backend, model or None, args.effort)
-            rows = run_eval(RAG(index, generator, top_k=args.top_k), items)
+            rag = RAG(index, generator, top_k=args.top_k, neighbours=args.neighbours)
+            rows = run_eval(rag, items)
         except ImportError as exc:
             skipped[config] = f"missing package ({exc.name}): install the optional extra"
         except Exception as exc:
@@ -155,6 +156,12 @@ def main(argv: list[str] | None = None) -> None:
             p.add_argument("--model", help=f"default: {defaults}")
         p.add_argument("--effort", default="medium", choices=["low", "medium", "high"])
         p.add_argument("--top-k", type=int, default=8)
+        p.add_argument(
+            "--neighbours",
+            type=int,
+            default=DEFAULT_NEIGHBOURS,
+            help="excerpts added next to the best results, on the same page (0: none)",
+        )
 
     def add_questions(p: argparse.ArgumentParser, out: str) -> None:
         p.add_argument("questions", type=Path)

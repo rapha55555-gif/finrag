@@ -170,3 +170,87 @@ def test_ollama_embedder_gives_up_after_retries():
     embedder.retry_delays = (0.0, 0.0)
     with pytest.raises(ConnectionError):
         embedder.embed_query("q")
+
+
+# --- neighbouring excerpts ---------------------------------------------------------
+
+
+def _neighbour_index() -> HybridIndex:
+    from finrag.ingest import Chunk
+
+    def page(doc: str, number: int, texts: list[str]) -> list[Chunk]:
+        return [
+            Chunk(f"{doc}:p{number}:c{i}", doc, doc.split("_")[0], 2025, number, text)
+            for i, text in enumerate(texts)
+        ]
+
+    return HybridIndex(
+        page("A_2025", 1, ["un deux trois", "trois quatre cinq"])
+        + page(
+            "A_2025",
+            2,
+            ["alpha beta gamma", "gamma delta epsilon", "epsilon zeta eta", "eta theta iota"],
+        )
+        + page("B_2025", 1, ["autre rapport"])
+    )
+
+
+def _hits(index: HybridIndex, ids: list[str]) -> list:
+    from finrag.index import Hit
+
+    chunks = {c.id: c for c in index.chunks}
+    return [Hit(chunks[i], 1.0 / rank, rank) for rank, i in enumerate(ids, start=1)]
+
+
+def test_neighbour_completes_the_passage_and_drops_the_overlap():
+    index = _neighbour_index()
+    [passage] = index.with_neighbours(_hits(index, ["A_2025:p2:c0"]), extra=1)
+    assert passage.chunk.id == "A_2025:p2:c0-c1"
+    assert passage.chunk.text == "alpha beta gamma delta epsilon"
+    assert (passage.chunk.page, passage.rank, passage.score) == (2, 1, 1.0)
+
+
+def test_neighbours_never_cross_a_page_or_a_report():
+    index = _neighbour_index()
+    [passage] = index.with_neighbours(_hits(index, ["A_2025:p1:c1"]), extra=4)
+    assert passage.chunk.id == "A_2025:p1:c0-c1"  # p. 2 starts right after: not added
+    [alone] = index.with_neighbours(_hits(index, ["B_2025:p1:c0"]), extra=4)
+    assert alone.chunk.id == "B_2025:p1:c0"
+
+
+def test_neighbours_of_the_best_results_come_first_within_the_budget():
+    index = _neighbour_index()
+    hits = index.with_neighbours(_hits(index, ["A_2025:p2:c2", "A_2025:p1:c0"]), extra=2)
+    assert [h.chunk.id for h in hits] == ["A_2025:p2:c1-c3", "A_2025:p1:c0"]
+    assert [h.rank for h in hits] == [1, 2]
+
+
+def test_retrieved_excerpts_that_touch_are_merged_at_the_best_rank():
+    index = _neighbour_index()
+    ids = ["A_2025:p2:c1", "B_2025:p1:c0", "A_2025:p2:c2"]
+    hits = index.with_neighbours(_hits(index, ids), extra=0)
+    assert [h.chunk.id for h in hits] == ["A_2025:p2:c1-c2", "B_2025:p1:c0"]
+    assert hits[0].chunk.text == "gamma delta epsilon zeta eta"
+
+
+def test_no_neighbour_leaves_the_results_unchanged(index):
+    hits = index.search("chiffre d'affaires", k=3)
+    assert index.with_neighbours(hits, extra=0) == hits
+
+
+def test_the_model_receives_the_passages():
+    from finrag.generate import NOT_FOUND, Answer
+    from finrag.pipeline import RAG
+
+    received = []
+
+    class Recorder:
+        model = "recorder"
+
+        def answer(self, question, hits):
+            received.extend(hits)
+            return Answer(text=NOT_FOUND, not_found=True, model=self.model)
+
+    result = RAG(_neighbour_index(), Recorder(), top_k=1, neighbours=1).ask("delta")
+    assert [h.chunk.id for h in received] == ["A_2025:p2:c0-c1"]
+    assert result.hits == received

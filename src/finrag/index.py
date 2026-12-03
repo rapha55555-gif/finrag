@@ -13,7 +13,7 @@ import re
 import sys
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import zip_longest
 from pathlib import Path
 from typing import Protocol
@@ -25,6 +25,11 @@ from finrag.ingest import Chunk, load_chunks, save_chunks
 
 # Local multilingual embedding model served by Ollama (`ollama pull bge-m3`, 1.2 GB).
 DEFAULT_EMBEDDER = "ollama:bge-m3"
+
+# Excerpts added next to the best results (see `HybridIndex.with_neighbours`): half the
+# 8 retrieved, so the text sent to the model grows by half at most and stays well inside
+# the context window set for local models.
+DEFAULT_NEIGHBOURS = 4
 
 STOPWORDS = frozenset(
     [
@@ -188,6 +193,27 @@ def _order(scores: np.ndarray, allowed: np.ndarray) -> list[int]:
     return [int(i) for i in np.argsort(-scores, kind="stable") if allowed[i]]
 
 
+def _merge(run: list[Chunk]) -> Chunk:
+    """Consecutive excerpts of one page as a single passage. Excerpts overlap (the end of
+    one is the start of the next), so the repeated words are dropped."""
+    if len(run) == 1:
+        return run[0]
+    words = run[0].text.split()
+    for chunk in run[1:]:
+        following = chunk.text.split()
+        overlap = next(
+            (
+                n
+                for n in range(min(len(words), len(following)), 0, -1)
+                if words[-n:] == following[:n]
+            ),
+            0,
+        )
+        words += following[overlap:]
+    last = run[-1].id.rsplit(":", 1)[-1]
+    return replace(run[0], id=f"{run[0].id}-{last}", text=" ".join(words))
+
+
 class HybridIndex:
     def __init__(
         self,
@@ -199,10 +225,11 @@ class HybridIndex:
             raise ValueError("Cannot build an index without chunks")
         if embeddings is not None and len(embeddings) != len(chunks):
             raise ValueError("One embedding per chunk is required")
-        self.chunks = chunks
+        self.chunks = chunks  # in reading order, as ingested: neighbours are adjacent
         self.embeddings = embeddings
         self.embedder = embedder
         self._bm25 = BM25Okapi([tokenize(c.text) for c in chunks])
+        self._position = {c.id: i for i, c in enumerate(chunks)}
 
     @classmethod
     def build(cls, chunks: list[Chunk], embedder: Embedder | None = None) -> HybridIndex:
@@ -241,6 +268,47 @@ class HybridIndex:
                 break
         top = list(best.items())[:k]
         return [Hit(self.chunks[i], 1.0 / d, rank) for rank, (i, d) in enumerate(top, start=1)]
+
+    def _same_page(self, i: int, j: int) -> bool:
+        a, b = self.chunks[i], self.chunks[j]
+        return a.doc_id == b.doc_id and a.page == b.page
+
+    def with_neighbours(self, hits: list[Hit], extra: int = DEFAULT_NEIGHBOURS) -> list[Hit]:
+        """Add the excerpts just before and after the best results, on the same page.
+
+        A page is cut into excerpts, and the sentence that answers can sit in the excerpt
+        next to the one retrieved: on AXA's p. 25 the sale is introduced in the excerpt
+        ranked 2nd and its expected gain stated in the next one, ranked 9th. Neighbours of
+        the best results come first, `extra` excerpts at most, so the text sent to the model
+        grows by a known amount and nothing retrieved is dropped. Excerpts that touch on a
+        page are merged into one passage, in reading order, ranked as its best excerpt.
+        """
+        seeds = [self._position[hit.chunk.id] for hit in hits]
+        chosen = set(seeds)
+        for i in seeds:
+            for j in (i - 1, i + 1):
+                if len(chosen) - len(seeds) >= extra:
+                    break
+                if 0 <= j < len(self.chunks) and j not in chosen and self._same_page(i, j):
+                    chosen.add(j)
+
+        runs: list[list[int]] = []  # consecutive excerpts of the same page
+        for i in sorted(chosen):
+            if runs and i == runs[-1][-1] + 1 and self._same_page(i, runs[-1][-1]):
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+        run_of = {i: n for n, run in enumerate(runs) for i in run}
+
+        merged: list[Hit] = []
+        placed: set[int] = set()
+        for hit, i in zip(hits, seeds, strict=True):
+            if run_of[i] in placed:
+                continue  # already given with a better-ranked excerpt of the same passage
+            placed.add(run_of[i])
+            passage = _merge([self.chunks[j] for j in runs[run_of[i]]])
+            merged.append(Hit(passage, hit.score, len(merged) + 1))
+        return merged
 
     # --- persistence (plain JSONL + .npy: no pickle, safe to share) -------------------
 

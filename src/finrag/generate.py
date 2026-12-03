@@ -33,7 +33,8 @@ NOT_FOUND = "NOT_FOUND"
 # Ollama gives every model a short context window (4,096 tokens) unless told otherwise.
 # Eight excerpts already take ~3,000 tokens, so a reasoning model such as gpt-oss ran out
 # of room mid-reasoning and returned an empty answer. 8,192 leaves room to reason and
-# still fits a 24B model in 24 GB of memory.
+# still fits a 24B model in 24 GB of memory. With their neighbouring excerpts, prompts
+# reach 4,900 tokens at most on the benchmark questions.
 OLLAMA_OPTIONS = {"temperature": 0, "num_ctx": 8192}
 
 # Models that support server-side refusal fallbacks (re-run on another model inside
