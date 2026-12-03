@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Data and outputs (reports are large and copyrighted: never commit them)
+data/raw/*
+!data/raw/.gitkeep
+data/index/
+results/latest/
+eval/drafts.jsonl
+
+# Secrets and OS files
+.env
+.DS_Store

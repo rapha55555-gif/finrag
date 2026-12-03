@@ -1,0 +1,16 @@
+{
+  "questions": 4,
+  "accuracy": 1.0,
+  "accuracy_answerable": 1.0,
+  "hallucination_rate": 0.0,
+  "false_abstention_rate": 0.0,
+  "retrieval_hit_rate": 1.0,
+  "citation_accuracy": 1.0,
+  "needs_human_review": 0,
+  "mean_cost_usd": 0.0,
+  "total_cost_usd": 0.0,
+  "median_latency_s": 2.7850539586506784,
+  "models": [
+    "gpt-oss:20b"
+  ]
+}

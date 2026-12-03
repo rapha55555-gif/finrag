@@ -1,0 +1,179 @@
+"""Evaluation harness: is the answer right, is it grounded, what did it cost?
+
+Grading is deterministic (no LLM judge), so a score can be reproduced and audited:
+- numbers: every expected figure must appear in the answer (1% tolerance, any scale:
+  "1 234,5 M€" matches 1.2345 billion);
+- keywords: every expected keyword must appear (case and accents ignored);
+- unanswerable questions: the only correct answer is to abstain (NOT_FOUND). Answering
+  them anyway is counted as a hallucination.
+"""
+
+from __future__ import annotations
+
+import json
+import statistics
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from finrag.numbers import normalize_text, numbers_match, parse_numbers
+from finrag.pipeline import RAG, RagResult
+
+
+class EvalItem(BaseModel):
+    id: str
+    question: str
+    company: str | None = None
+    doc_id: str | None = None
+    answer: str = ""  # reference answer, for humans reading the report
+    numbers: list[float] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+    pages: list[int] = Field(default_factory=list)  # pages that contain the answer
+    unanswerable: bool = False
+    verified: bool = True  # False = drafted by a model, not yet checked by a human
+
+
+def load_items(path: Path, only_verified: bool = True) -> list[EvalItem]:
+    items = [
+        EvalItem.model_validate_json(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    return [item for item in items if item.verified or not only_verified]
+
+
+@dataclass
+class Graded:
+    id: str
+    question: str
+    reference: str
+    answer: str
+    correct: bool | None  # None = no automatic criterion, needs a human
+    abstained: bool
+    unanswerable: bool
+    retrieval_hit: bool | None  # a gold page was among the retrieved excerpts
+    citation_hit: bool | None  # the answer cited a gold page
+    cited_pages: list[int]
+    model: str
+    cost_usd: float
+    latency_s: float
+
+
+def _page_hit(pairs: set[tuple[str, int]], item: EvalItem) -> bool | None:
+    if not item.pages:
+        return None
+    return any(page in item.pages and (item.doc_id in (None, doc)) for doc, page in pairs)
+
+
+def grade(item: EvalItem, result: RagResult) -> Graded:
+    answer = result.answer
+    if item.unanswerable:
+        correct: bool | None = answer.not_found
+    elif answer.not_found or answer.refused:
+        correct = False
+    elif not item.numbers and not item.keywords:
+        correct = None
+    else:
+        text = normalize_text(answer.text)
+        correct = numbers_match(item.numbers, parse_numbers(answer.text)) and all(
+            normalize_text(kw) in text for kw in item.keywords
+        )
+
+    retrieved = {(hit.chunk.doc_id, hit.chunk.page) for hit in result.hits}
+    cited = answer.cited_pages
+    return Graded(
+        id=item.id,
+        question=item.question,
+        reference=item.answer,
+        answer=answer.text,
+        correct=correct,
+        abstained=answer.not_found,
+        unanswerable=item.unanswerable,
+        retrieval_hit=_page_hit(retrieved, item),
+        citation_hit=_page_hit(cited, item) if not answer.not_found else None,
+        cited_pages=sorted(page for _, page in cited),
+        model=answer.model,
+        cost_usd=answer.cost_usd,
+        latency_s=answer.latency_s,
+    )
+
+
+def run_eval(rag: RAG, items: list[EvalItem], progress: bool = True) -> list[Graded]:
+    rows = []
+    for i, item in enumerate(items, start=1):
+        result = rag.ask(item.question, company=item.company)
+        rows.append(grade(item, result))
+        if progress:
+            mark = {True: "ok", False: "FAIL", None: "?"}[rows[-1].correct]
+            print(f"[{i}/{len(items)}] {mark:4} {item.id}", flush=True)
+    return rows
+
+
+def _rate(values: list[bool | None]) -> float | None:
+    known = [v for v in values if v is not None]
+    return sum(known) / len(known) if known else None
+
+
+def summarize(rows: list[Graded]) -> dict:
+    answerable = [r for r in rows if not r.unanswerable]
+    unanswerable = [r for r in rows if r.unanswerable]
+    latencies = [r.latency_s for r in rows]
+    return {
+        "questions": len(rows),
+        "accuracy": _rate([r.correct for r in rows]),
+        "accuracy_answerable": _rate([r.correct for r in answerable]),
+        "hallucination_rate": _rate([not r.abstained for r in unanswerable]),
+        "false_abstention_rate": _rate([r.abstained for r in answerable]),
+        "retrieval_hit_rate": _rate([r.retrieval_hit for r in answerable]),
+        "citation_accuracy": _rate([r.citation_hit for r in answerable]),
+        "needs_human_review": sum(r.correct is None for r in rows),
+        "mean_cost_usd": statistics.fmean(r.cost_usd for r in rows) if rows else 0.0,
+        "total_cost_usd": sum(r.cost_usd for r in rows),
+        "median_latency_s": statistics.median(latencies) if latencies else 0.0,
+        "models": sorted({r.model for r in rows}),
+    }
+
+
+SUMMARY_LABELS = {
+    "accuracy": "Accuracy (all questions)",
+    "accuracy_answerable": "Accuracy (answerable)",
+    "hallucination_rate": "Hallucination rate (unanswerable questions answered anyway)",
+    "false_abstention_rate": "False abstention rate",
+    "retrieval_hit_rate": "Retrieval hit rate (gold page in top-k)",
+    "citation_accuracy": "Citation accuracy (gold page cited)",
+    "mean_cost_usd": "Mean cost per question (USD)",
+    "median_latency_s": "Median latency (s)",
+}
+
+
+def format_summary(summary: dict) -> str:
+    lines = [
+        f"Model: {', '.join(summary['models'])} - {summary['questions']} questions",
+        "",
+        "| Metric | Value |",
+        "|---|---|",
+    ]
+    for key, label in SUMMARY_LABELS.items():
+        value = summary[key]
+        if value is None:
+            shown = "n/a"
+        elif key.endswith("_usd"):
+            shown = f"${value:.4f}"
+        elif key.endswith("_s"):
+            shown = f"{value:.1f}"
+        else:
+            shown = f"{value:.1%}"
+        lines.append(f"| {label} | {shown} |")
+    if summary["needs_human_review"]:
+        lines.append(f"\n{summary['needs_human_review']} answer(s) have no automatic criterion.")
+    return "\n".join(lines)
+
+
+def write_report(rows: list[Graded], summary: dict, out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with (out_dir / "results.jsonl").open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(asdict(row), ensure_ascii=False) + "\n")
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    (out_dir / "summary.md").write_text(format_summary(summary) + "\n", encoding="utf-8")
