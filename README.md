@@ -34,9 +34,9 @@ flowchart LR
     subgraph Indexing
         P["PDF reports"] --> C["Page-aware chunks<br/>(never cross a page)"]
         C --> B["BM25 index"]
-        C -. optional .-> E["Dense embeddings<br/>multilingual E5"]
+        C -. optional .-> E["Dense embeddings<br/>bge-m3, local via Ollama"]
     end
-    Q["Question"] --> R["Retrieval<br/>RRF fusion + company filter"]
+    Q["Question"] --> R["Retrieval<br/>BM25 and embeddings interleaved,<br/>company filter"]
     B --> R
     E -.-> R
     R --> G["Claude API<br/>one document block per excerpt,<br/>native citations"]
@@ -51,7 +51,8 @@ flowchart LR
 | Design choice | Why |
 |---|---|
 | A chunk never crosses a page | Citations point to one exact page |
-| BM25 first, dense embeddings optional | Financial questions hinge on exact terms (line items, years); dense retrieval adds paraphrase recall. The two are fused with Reciprocal Rank Fusion, which needs no tuning |
+| BM25 plus dense embeddings (hybrid) | BM25 catches exact terms (a segment name, a line item, a year); embeddings (`bge-m3`, multilingual, run locally by Ollama) catch meaning, such as the one sentence that states the group's revenue among hundreds of pages that repeat "chiffre d'affaires". Each search fails where the other succeeds (see the errors below) |
+| The two rankings are interleaved | Each search contributes its next best excerpt in turn, so the first result of each always reaches the model. Reciprocal Rank Fusion (k=60) was tried first: it favoured excerpts both searches rank as merely good and pushed out a page BM25 ranked first. Interleaving has no weight to tune on a small question set |
 | Company filter | Avoids mixing up two companies' figures, the most damaging error in practice |
 | Native citations (`document` blocks with `citations: enabled`) | The API returns which excerpt backs each sentence, so citations are checked rather than trusted |
 | `NOT_FOUND` contract | Makes abstention measurable: the hallucination rate is a first-class metric |
@@ -112,39 +113,56 @@ cited page):
 
 **Benchmark: two open models, run locally.** The 16 verified questions of
 [`eval/questions.jsonl`](eval/questions.jsonl) (11 answerable, 5 traps whose answer is not
-in the report) through `finrag compare`, with the same retrieval for both models.
+in the report) through `finrag compare`, with the same hybrid retrieval (BM25 + `bge-m3`
+embeddings) for both models.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/benchmark-dark.svg">
-  <img src="docs/benchmark.svg" width="880" alt="Benchmark of gpt-oss 20B and Mistral Small 3.2 24B on 16 questions. Accuracy 81% for both. Citation accuracy 100% for gpt-oss, 89% for Mistral Small. Hallucination rate 0% for both. False abstention 9% for gpt-oss, 18% for Mistral Small. Median time per answer 13.3 s for gpt-oss, 29.9 s for Mistral Small.">
+  <img src="docs/benchmark.svg" width="880" alt="Benchmark of gpt-oss 20B and Mistral Small 3.2 24B on 16 questions. Accuracy 81% for gpt-oss, 94% for Mistral Small. Citation accuracy 91% for both. Hallucination rate 0% for both. False abstention 0% for both. Median time per answer 11.0 s for gpt-oss, 28.1 s for Mistral Small.">
 </picture>
 
 | Model | Accuracy | Answerable questions | Hallucinations (5 traps) | False abstentions | Citation accuracy | Median time | Cost |
 |---|---|---|---|---|---|---|---|
-| gpt-oss 20B | 81% (13/16) | 8/11 | 0/5 | 1/11 | 10/10 | 13.3 s | $0 |
-| Mistral Small 3.2 | 81% (13/16) | 8/11 | 0/5 | 2/11 | 8/9 | 29.9 s | $0 |
+| gpt-oss 20B | 81% (13/16) | 8/11 | 0/5 | 0/11 | 10/11 | 11.0 s | $0 |
+| Mistral Small 3.2 | 94% (15/16) | 10/11 | 0/5 | 0/11 | 10/11 | 28.1 s | $0 |
+
+**What hybrid search changed.** The same questions and models, with keyword search only
+(the first run) and with hybrid search:
+
+| | Keywords only (BM25) | Hybrid (BM25 + `bge-m3`) |
+|---|---|---|
+| A gold page among the 8 excerpts given to the model | 10/11 | 11/11 |
+| Correct answers, gpt-oss 20B | 13/16 | 13/16 |
+| Correct answers, Mistral Small 3.2 | 13/16 | 15/16 |
+| False abstentions, gpt-oss / Mistral Small | 1 / 2 | 0 / 0 |
+| Hallucinations on the 5 traps | 0 / 0 | 0 / 0 |
 
 Both models run with Ollama on an Apple M4 Pro (24 GB); the raw answers are in
 [`results/benchmark/`](results/benchmark/) and the chart is drawn by
 `scripts/plot_benchmark.py`. What the numbers say:
 
-- **A tie on accuracy, and no invented answer.** Neither model answered a trap question:
-  both said the figure was not in the report.
-- **gpt-oss is the better default here:** twice as fast, and every answer cites a page that
-  holds the expected figure. Mistral Small gave up more often (`NOT_FOUND` on a question whose page
-  was retrieved) and gave one answer without a valid citation.
-- **The errors are the interesting part.** Each was checked on the report page:
+- **Retrieval was the bottleneck for Mistral Small.** With the right page in its excerpts,
+  it answers 15 of 16 and no longer gives up on questions it could answer.
+- **gpt-oss stays at 13:** it now finds Air Liquide's revenue, but misread a BNP Paribas
+  table it was given in both runs. It is still 2.5 times faster.
+- **No invented answer.** Neither model answered a trap question, with either search.
+- **Each error was checked on the report page:**
 
 | Question (expected) | gpt-oss 20B | Mistral Small 3.2 | Cause |
 |---|---|---|---|
-| AXA: capital gain expected from the sale of AXA IM (about €2.2bn) | €5.1bn, the **sale price** on the same page | `NOT_FOUND`, although the page was retrieved | Two amounts for the same deal on one page |
-| Air Liquide: 2025 revenue (€26,940m) | `NOT_FOUND` | `NOT_FOUND` | Retrieval miss (see below): both abstained rather than guess |
-| TotalEnergies: Refining & Chemicals Scope 1+2 cut vs 2015 (40%) | "$1.5bn", the next figure in a flattened key-figures block | correct | Flattened layout |
-| BNP Paribas: full-time equivalents at end 2025 (179,840) | correct | 177,952, the **2024** column of a flattened table | Flattened table |
+| AXA: capital gain expected from the sale of AXA IM (about €2.2bn, group) | €1,656m | €1,656m | **Wrong scope:** the gain booked in the parent company's own accounts (AXA SA, p. 522), a passage hybrid search brought in. With keywords only, gpt-oss gave the sale price (€5.1bn) and Mistral Small abstained |
+| TotalEnergies: Refining & Chemicals Scope 1+2 cut vs 2015 (40%) | "$1.5bn", the next figure in a flattened key-figures block | correct | Flattened layout (same error in both runs) |
+| BNP Paribas: BCEF pre-tax income (€1,563m) | €1,759m, the line above in the same table, before the share of Wealth Management is removed | correct | Flattened table |
 
-With 16 questions, one question moves accuracy by 6 points: the set is being grown to about
-100 questions before finer conclusions. The Claude and Mistral API backends are
-implemented and tested offline with fakes; they are not in this benchmark because their
+Citations count when they point to any page that states the answer. Two questions gained
+pages after a check on the PDF (Air Liquide's revenue is printed on 11 pages; TotalEnergies'
+figure on p. 54 and 102 as well), and both runs were re-scored with
+`scripts/regrade_citations.py`, which reuses the saved answers and calls no model.
+
+With 16 questions, one question moves accuracy by 6 points, and a model can read the same
+page differently when the other excerpts change (gpt-oss on BNP Paribas): the set is being
+grown to about 100 questions before finer conclusions. The Claude and Mistral API backends
+are implemented and tested offline with fakes; they are not in this benchmark because their
 APIs are paid.
 
 ### What the errors taught me
@@ -157,8 +175,10 @@ APIs are paid.
 | Two AXA citations pointed to a page where the figure is **not visible**. AXA's PDF stores each page as one half of a two-page spread, and text extraction read the whole spread for both halves | Only the text inside the visible area (crop box) is kept. AXA went from 4,018 to 2,113 chunks: half were duplicates filed under the wrong page |
 | The local model returned an **empty answer** to a trap question, and the grader counted it as a hallucination | Ollama gives models a 4,096-token window by default; eight excerpts plus gpt-oss's reasoning overflowed it. The window is now 8,192 tokens, and empty answers are counted apart from hallucinations |
 | The grader **rejected a correct answer**: `2 558 M$` from a detailed table, against a reference of `2,6 G$` from a key-figures page | A more precise figure that rounds to the reference now counts (references with at least two significant digits only), and each question lists every page that shows its answer |
-| Retrieval **missed the simplest question**, Air Liquide's total revenue: BM25 ranked green-taxonomy pages, which repeat "chiffre d'affaires" dozens of times, above the key-figures table | Open. Next step: hybrid dense retrieval or a reranker, measured on the same questions |
-| PDF text extraction **flattens tables** (`% % % m€ ...`). In the benchmark, each model once read a neighbouring figure: the next one in a key-figures block (gpt-oss, TotalEnergies), or the 2024 column for 2025 (Mistral Small, BNP Paribas) | Next step: table-aware extraction (see roadmap) |
+| Retrieval **missed the simplest question**, Air Liquide's total revenue. The report says "chiffre d'affaires" 257 times, 68 of them in green-taxonomy passages: BM25 ranked nine passages above the first page that states the figure, and the plainest sentence 133rd | Hybrid search: BM25 plus `bge-m3` embeddings, a multilingual model run locally by Ollama. A gold page is now among the 8 excerpts for 11 of 11 questions (10 before), and no question ranks its gold page lower. A simpler change also reaches 11 of 11 on this small set: BM25 statistics computed on the searched report only (gold page 6th instead of 10th). It is next in line, to be measured on the larger set |
+| Embeddings alone ranked TotalEnergies' Refining & Chemicals page **82nd**: they matched the group's climate targets, not the segment name. Reciprocal Rank Fusion then pushed out the page BM25 ranked first | The two rankings are **interleaved**, so the first result of each search always reaches the model |
+| Hybrid search brought in a passage from the **parent company's own accounts** (AXA SA), and both models gave its €1,656m gain instead of the group's expected €2.2bn | Open: tag each excerpt with its section (consolidated or parent-company accounts) and show it to the model |
+| PDF text extraction **flattens tables** (`% % % m€ ...`). In the benchmark, models read a neighbouring figure three times: the next one in a key-figures block (TotalEnergies), the 2024 column for 2025, and the line above the right one (BNP Paribas) | Next step: table-aware extraction (see roadmap) |
 
 ## Quick start
 
@@ -169,7 +189,10 @@ uv sync                                   # Python 3.12+, https://docs.astral.sh
 # 1. Data: put annual reports in data/raw/ as <company>_<year>.pdf (see data/README.md)
 #    or try the fictional example report:
 uv run python scripts/make_example_report.py
-uv run finrag ingest
+uv run finrag ingest                      # keyword search (BM25) only
+#    Hybrid search, recommended: embeddings from a free local model (1.2 GB)
+uv sync --extra local && ollama pull bge-m3
+uv run finrag ingest --dense
 
 # 2. API keys: copy .env.example to .env and fill in the keys you have (.env is git-ignored)
 cp .env.example .env
@@ -194,7 +217,10 @@ uv run finrag compare eval/example.jsonl
 
 Options: `--backend claude|mistral|ollama`, `--model` (defaults: `claude-opus-5-5`,
 `mistral-large-4-0`, `gpt-oss:20b`), `--effort low|medium|high` (Claude), `--top-k`,
-`--company`, `--dense` (hybrid retrieval, needs `uv sync --extra dense`). `finrag compare`
+`--company`, `--bm25-only` (ignore the index's embeddings). `finrag ingest --dense` embeds
+the excerpts with `bge-m3` through Ollama, or with a sentence-transformers model
+(`--dense st:<model>`, needs `uv sync --extra dense`); the query is then always embedded by
+the model recorded in the index. `finrag compare`
 runs `gpt-oss:20b` and `mistral-small3.2` locally by default; `--configs backend:model ...`
 chooses other models, including paid API ones.
 
@@ -205,7 +231,7 @@ Docker: `docker build -t finrag . && docker run -p 8501:8501 -v "$PWD/data:/app/
 ```
 src/finrag/
   ingest.py     PDF -> page-aware chunks
-  index.py      BM25 + optional dense embeddings, Reciprocal Rank Fusion, persistence
+  index.py      BM25 + optional dense embeddings (Ollama or sentence-transformers), interleaving
   generate.py   Claude (native citations, refusal fallbacks), Mistral and Ollama backends
   pipeline.py   retrieve -> generate
   evaluate.py   deterministic grader, metrics, reports
@@ -216,7 +242,7 @@ app/            Streamlit demo (URL parameters: ?q=...&company=LVMH&backend=olla
 docs/           screenshot, benchmark chart
 scripts/        draft eval questions, plot the benchmark, write the example report
 eval/           question format, example set
-tests/          61 tests on generated PDFs, no network or API key needed
+tests/          68 tests on generated PDFs, no network or API key needed
 ```
 
 ## Development
@@ -232,10 +258,12 @@ CI runs both on every push (GitHub Actions).
 
 - [x] First hand-checked questions (16) and a benchmark of two open models
 - [ ] Grow the hand-checked set to ~100 questions, including multi-page ones
-- [ ] Retrieval for key-figures questions: hybrid dense retrieval or a reranker
+- [x] Hybrid retrieval (BM25 + local embeddings), measured question by question
+- [ ] BM25 statistics per report, then a reranker on the top 50 excerpts, once the question set is large enough to show a gain
+- [ ] Section titles in each excerpt, and removal of duplicate pages
 - [ ] Native Mistral citations (reference chunks through a tool message) instead of `[n]` markers
 - [ ] Table extraction (many figures live in tables that plain text extraction flattens)
-- [ ] Compare chunk sizes, top-k and BM25 vs hybrid on the eval set
+- [ ] Compare chunk sizes and top-k on the eval set
 - [ ] Questions that span several pages or compare two years
 
 ## License

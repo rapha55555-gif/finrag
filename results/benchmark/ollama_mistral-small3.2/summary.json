@@ -1,16 +1,16 @@
 {
   "questions": 16,
-  "accuracy": 0.8125,
-  "accuracy_answerable": 0.7272727272727273,
+  "accuracy": 0.9375,
+  "accuracy_answerable": 0.9090909090909091,
   "hallucination_rate": 0.0,
-  "false_abstention_rate": 0.18181818181818182,
-  "retrieval_hit_rate": 0.9090909090909091,
-  "citation_accuracy": 0.8888888888888888,
+  "false_abstention_rate": 0.0,
+  "retrieval_hit_rate": 1.0,
+  "citation_accuracy": 0.9090909090909091,
   "empty_answers": 0,
   "needs_human_review": 0,
   "mean_cost_usd": 0.0,
   "total_cost_usd": 0.0,
-  "median_latency_s": 29.86991558340378,
+  "median_latency_s": 28.06285747885704,
   "models": [
     "mistral-small3.2"
   ]
