@@ -140,3 +140,33 @@ def test_missing_embedder_package_falls_back_to_keywords(chunks, tmp_path, monke
     loaded = HybridIndex.load(tmp_path)
     assert not loaded.uses_dense
     assert loaded.search("effectifs salariés")
+
+
+def test_ollama_embedder_retries_a_dropped_connection():
+    from finrag.index import OllamaEmbedder
+
+    class FlakyClient(FakeOllamaClient):
+        def embed(self, model, input):
+            if not self.calls:
+                self.calls.append("failed")
+                raise ConnectionError("EOF")
+            return super().embed(model, input)
+
+    embedder = OllamaEmbedder("bge-m3", client=FlakyClient())
+    embedder.retry_delays = (0.0, 0.0)
+    assert embedder.embed_query("q").shape == (3,)
+
+
+def test_ollama_embedder_gives_up_after_retries():
+    import pytest
+
+    from finrag.index import OllamaEmbedder
+
+    class DeadClient:
+        def embed(self, model, input):
+            raise ConnectionError("Ollama is not running")
+
+    embedder = OllamaEmbedder("bge-m3", client=DeadClient())
+    embedder.retry_delays = (0.0, 0.0)
+    with pytest.raises(ConnectionError):
+        embedder.embed_query("q")

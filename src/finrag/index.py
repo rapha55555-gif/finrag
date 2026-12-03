@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
 import unicodedata
 from dataclasses import dataclass
 from itertools import zip_longest
@@ -115,12 +116,25 @@ class OllamaEmbedder:
         self.model = model
         self.batch = batch
         self.name = f"ollama:{model}"
+        self.retry_delays = (2.0, 10.0)  # seconds; see _call
+
+    def _call(self, batch: list[str]) -> list[list[float]]:
+        """One embed request, retried twice. Ollama can drop the connection while it swaps
+        large models in and out of memory (seen during a benchmark: "EOF", status 400)."""
+        for delay in (*self.retry_delays, None):
+            try:
+                return self.client.embed(model=self.model, input=batch)["embeddings"]
+            except Exception as exc:
+                if delay is None:
+                    raise
+                print(f"embedding failed ({exc}), retrying in {delay:.0f} s", file=sys.stderr)
+                time.sleep(delay)
+        raise AssertionError("unreachable")
 
     def _embed(self, texts: list[str], progress: bool = False) -> np.ndarray:
         vectors: list[list[float]] = []
         for start in range(0, len(texts), self.batch):
-            batch = texts[start : start + self.batch]
-            vectors += self.client.embed(model=self.model, input=batch)["embeddings"]
+            vectors += self._call(texts[start : start + self.batch])
             if progress and (len(vectors) % (self.batch * 25) == 0 or len(vectors) == len(texts)):
                 print(f"embedded {len(vectors)}/{len(texts)} chunks", file=sys.stderr, flush=True)
         array = np.asarray(vectors, dtype=np.float32)

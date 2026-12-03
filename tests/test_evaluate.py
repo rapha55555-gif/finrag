@@ -72,6 +72,17 @@ def test_grade_correct_answer(index):
     assert row.correct and row.retrieval_hit and row.citation_hit and row.cited_pages == [2]
 
 
+def test_retrieval_needs_the_excerpt_that_holds_the_answer(index):
+    """Page 2 is retrieved, but no excerpt of it holds this figure: not a retrieval hit."""
+    item = EvalItem(**{**REVENUE.__dict__, "id": "q1b", "numbers": [9876.5]})
+    row = run_one(index, item, "NOT_FOUND")
+    assert 2 in {
+        hit.chunk.page
+        for hit in RAG(index, StaticGenerator("")).ask(item.question, item.company).hits
+    }
+    assert row.retrieval_hit is False
+
+
 def test_grade_wrong_number(index):
     assert run_one(index, REVENUE, "Il s'élève à 1 500 millions d'euros.").correct is False
 

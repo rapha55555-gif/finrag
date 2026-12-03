@@ -56,7 +56,7 @@ class Graded:
     abstained: bool
     empty: bool  # no answer at all: the model was cut off or failed
     unanswerable: bool
-    retrieval_hit: bool | None  # a gold page was among the retrieved excerpts
+    retrieval_hit: bool | None  # the excerpt holding the answer was retrieved
     citation_hit: bool | None  # the answer cited a gold page
     cited_pages: list[int]
     model: str
@@ -68,6 +68,25 @@ def _page_hit(pairs: set[tuple[str, int]], item: EvalItem) -> bool | None:
     if not item.pages:
         return None
     return any(page in item.pages and (item.doc_id in (None, doc)) for doc, page in pairs)
+
+
+def _answer_retrieved(hits: list, item: EvalItem) -> bool | None:
+    """The excerpt that holds the answer reached the model: on a gold page, with the expected
+    figures and keywords. A page is cut into several excerpts, so retrieving one of its
+    excerpts proves nothing (AXA p. 25: six excerpts, and the one retrieved was about
+    another deal)."""
+    if not item.pages:
+        return None
+    for hit in hits:
+        chunk = hit.chunk
+        if chunk.page not in item.pages or item.doc_id not in (None, chunk.doc_id):
+            continue
+        text = normalize_text(chunk.text)
+        if (not item.numbers or answer_has_figures(item.numbers, chunk.text)) and all(
+            normalize_text(kw) in text for kw in item.keywords
+        ):
+            return True
+    return False
 
 
 def grade(item: EvalItem, result: RagResult) -> Graded:
@@ -85,7 +104,6 @@ def grade(item: EvalItem, result: RagResult) -> Graded:
             normalize_text(kw) in text for kw in item.keywords
         )
 
-    retrieved = {(hit.chunk.doc_id, hit.chunk.page) for hit in result.hits}
     cited = answer.cited_pages
     return Graded(
         id=item.id,
@@ -96,7 +114,7 @@ def grade(item: EvalItem, result: RagResult) -> Graded:
         abstained=answer.not_found,
         empty=empty,
         unanswerable=item.unanswerable,
-        retrieval_hit=_page_hit(retrieved, item),
+        retrieval_hit=_answer_retrieved(result.hits, item),
         citation_hit=_page_hit(cited, item) if not answer.not_found else None,
         cited_pages=sorted(page for _, page in cited),
         model=answer.model,
@@ -147,7 +165,7 @@ SUMMARY_LABELS = {
     "accuracy_answerable": "Accuracy (answerable)",
     "hallucination_rate": "Hallucination rate (unanswerable questions answered anyway)",
     "false_abstention_rate": "False abstention rate",
-    "retrieval_hit_rate": "Retrieval hit rate (gold page in top-k)",
+    "retrieval_hit_rate": "Retrieval hit rate (excerpt holding the answer in top-k)",
     "citation_accuracy": "Citation accuracy (gold page cited)",
     "mean_cost_usd": "Mean cost per question (USD)",
     "median_latency_s": "Median latency",
