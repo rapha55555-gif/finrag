@@ -121,8 +121,8 @@ in the report) through `finrag compare`, with the same retrieval for both models
 
 | Model | Accuracy | Answerable questions | Hallucinations (5 traps) | False abstentions | Citation accuracy | Median time | Cost |
 |---|---|---|---|---|---|---|---|
-| gpt-oss 20B (OpenAI, open weights) | 81% (13/16) | 8/11 | 0/5 | 1/11 | 10/10 | 13.3 s | $0 |
-| Mistral Small 3.2 24B (Mistral AI, open weights) | 81% (13/16) | 8/11 | 0/5 | 2/11 | 8/9 | 29.9 s | $0 |
+| gpt-oss 20B | 81% (13/16) | 8/11 | 0/5 | 1/11 | 10/10 | 13.3 s | $0 |
+| Mistral Small 3.2 | 81% (13/16) | 8/11 | 0/5 | 2/11 | 8/9 | 29.9 s | $0 |
 
 Both models run with Ollama on an Apple M4 Pro (24 GB); the raw answers are in
 [`results/benchmark/`](results/benchmark/) and the chart is drawn by
