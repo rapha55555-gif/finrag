@@ -4,13 +4,13 @@
   "accuracy_answerable": 0.9090909090909091,
   "hallucination_rate": 0.0,
   "false_abstention_rate": 0.0,
-  "retrieval_hit_rate": 1.0,
+  "retrieval_hit_rate": 0.9090909090909091,
   "citation_accuracy": 0.9090909090909091,
   "empty_answers": 0,
   "needs_human_review": 0,
   "mean_cost_usd": 0.0,
   "total_cost_usd": 0.0,
-  "median_latency_s": 28.06285747885704,
+  "median_latency_s": 27.326162500074133,
   "models": [
     "mistral-small3.2"
   ]

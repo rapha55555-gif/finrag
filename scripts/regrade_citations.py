@@ -39,7 +39,9 @@ def main() -> None:
             row.citation_hit = hit
         summary = summarize(rows)
         write_report(rows, summary, results.parent)
-        summaries[label_of.get(results.parent.name, results.parent.name)] = summary
+        # backend:model, as `finrag compare` names it (folder `ollama_gpt-oss_20b`)
+        fallback = f"{results.parent.name.split('_')[0]}:{summary['models'][0]}"
+        summaries[label_of.get(results.parent.name, fallback)] = summary
         print(f"{results.parent.name}: {changed} citation(s) re-scored")
 
     report = [
