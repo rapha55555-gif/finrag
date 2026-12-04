@@ -150,6 +150,11 @@ Both models run with Ollama on an Apple M4 Pro (24 GB); the raw answers are in
 - **More text has a cost.** Neighbouring excerpts make prompts about 40% longer. Mistral
   Small reads about 140 tokens per second on this machine, so its median time rises from
   27.3 s to 35.9 s; gpt-oss is barely slower.
+- **With table rows, search alone reaches 11 of 11.** The excerpt holding the answer now
+  reaches the model even without neighbouring excerpts, which add about 36% more text. The
+  rows that mislead gpt-oss (below) come from search itself, not from the neighbours, so
+  removing them would only save time. They stay on until the larger question set shows
+  whether they still help.
 - **gpt-oss stays at 13: clean tables fixed one error and exposed another.** Neighbouring
   excerpts fixed AXA but brought in more tables, flattened into runs of numbers, and gpt-oss
   took the wrong cell in two of them. Table rows now keep their cells, and it reads BNP
