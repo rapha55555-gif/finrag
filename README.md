@@ -32,7 +32,7 @@ number is worse than useless. So the project is built around three rules:
 ```mermaid
 flowchart LR
     subgraph Indexing
-        P["PDF reports"] --> C["Page-aware chunks<br/>(never cross a page)"]
+        P["PDF reports"] --> C["Page-aware chunks<br/>(never cross a page),<br/>table rows keep their cells"]
         C --> B["BM25 index"]
         C -. optional .-> E["Dense embeddings<br/>bge-m3, local via Ollama"]
     end
@@ -51,6 +51,7 @@ flowchart LR
 | Design choice | Why |
 |---|---|
 | A chunk never crosses a page | Citations point to one exact page |
+| Table rows keep their cells | Plain text extraction prints a table row as one run of words: in "TOTAL GROUPE 51 223 0 16 288 (3 890) (317) (4 207) 179 840", nothing tells where a cell ends, and models took the wrong cell. Rows now keep their cells, separated by a vertical bar. Reports that write thousands with a non-breaking space (AXA, BNP Paribas) are split on ordinary spaces; for the others, the columns come from pypdf's layout mode, used only for table rows because it scrambles text set in two columns. Every word of every page is kept, in the same order (checked on the five reports) |
 | BM25 plus dense embeddings (hybrid) | BM25 catches exact terms (a segment name, a line item, a year); embeddings (`bge-m3`, multilingual, run locally by Ollama) catch meaning, such as the one sentence that states the group's revenue among hundreds of pages that repeat "chiffre d'affaires". Each search fails where the other succeeds (see the errors below) |
 | The two rankings are interleaved | Each search contributes its next best excerpt in turn, so the first result of each always reaches the model. Reciprocal Rank Fusion (k=60) was tried first: it favoured excerpts both searches rank as merely good and pushed out a page BM25 ranked first. Interleaving has no weight to tune on a small question set |
 | Neighbouring excerpts | The answer can sit in the excerpt next to the one retrieved (AXA: the sale is introduced in the excerpt ranked 2nd, its gain stated in the next one). The excerpts just before and after the best results, on the same page, are added, 4 at most, and excerpts that touch are merged into one passage. Nothing retrieved is dropped, and the prompt grows by about 40% (4,900 tokens at most on the benchmark) |
@@ -98,7 +99,7 @@ the hallucination rate is measured, not assumed. Format: [`eval/README.md`](eval
 ### Results
 
 Corpus: the 2025 annual reports of TotalEnergies, LVMH, Air Liquide, BNP Paribas and AXA
-(~3,100 pages, 12,100 chunks; sources in [`data/README.md`](data/README.md)).
+(~3,100 pages, 12,500 chunks; sources in [`data/README.md`](data/README.md)).
 
 **Spot check on the real reports** (local model `gpt-oss:20b`, every answer checked on the
 cited page):
@@ -115,29 +116,30 @@ cited page):
 **Benchmark: two open models, run locally.** The 16 verified questions of
 [`eval/questions.jsonl`](eval/questions.jsonl) (11 answerable, 5 traps whose answer is not
 in the report) through `finrag compare`, with the same retrieval for both models: hybrid
-search (BM25 + `bge-m3` embeddings) and the neighbouring excerpts of the best results.
+search (BM25 + `bge-m3` embeddings), the neighbouring excerpts of the best results, and
+table rows that keep their cells.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/benchmark-dark.svg">
-  <img src="docs/benchmark.svg" width="880" alt="Benchmark of gpt-oss 20B and Mistral Small 3.2 24B on 16 questions. Accuracy 81% for gpt-oss, 100% for Mistral Small. Citation accuracy 100% for both. Hallucination rate 20% for gpt-oss, 0% for Mistral Small. False abstention 0% for both. Median time per answer 11.4 s for gpt-oss, 35.9 s for Mistral Small.">
+  <img src="docs/benchmark.svg" width="880" alt="Benchmark of gpt-oss 20B and Mistral Small 3.2 24B on 16 questions. Accuracy 81% for gpt-oss, 100% for Mistral Small. Citation accuracy 91% for gpt-oss, 100% for Mistral Small. Hallucination rate 20% for gpt-oss, 0% for Mistral Small. False abstention 0% for both. Median time per answer 12.4 s for gpt-oss, 34.1 s for Mistral Small.">
 </picture>
 
 | Model | Accuracy | Answerable questions | Hallucinations (5 traps) | False abstentions | Citation accuracy | Median time | Cost |
 |---|---|---|---|---|---|---|---|
-| gpt-oss 20B | 81% (13/16) | 9/11 | 1/5 | 0/11 | 11/11 | 11.4 s | $0 |
-| Mistral Small 3.2 | 100% (16/16) | 11/11 | 0/5 | 0/11 | 11/11 | 35.9 s | $0 |
+| gpt-oss 20B | 81% (13/16) | 9/11 | 1/5 | 0/11 | 10/11 | 12.4 s | $0 |
+| Mistral Small 3.2 | 100% (16/16) | 11/11 | 0/5 | 0/11 | 11/11 | 34.1 s | $0 |
 
-**What each retrieval change did.** The same models and questions, run three times. Between
-the first two runs, the AXA question was reworded to name the group's scope (see below):
+**What each change did.** The same models and questions, run four times. Between the first
+two runs, the AXA question was reworded to name the group's scope (see below):
 
-| | Keywords only (BM25) | Hybrid (BM25 + `bge-m3`) | Hybrid + neighbouring excerpts |
-|---|---|---|---|
-| The excerpt holding the answer reaches the model | 9/11 | 10/11 | 11/11 |
-| Correct answers, gpt-oss 20B | 13/16 | 13/16 | 13/16 |
-| Correct answers, Mistral Small 3.2 | 13/16 | 15/16 | 16/16 |
-| False abstentions, gpt-oss / Mistral Small | 1 / 2 | 1 / 0 | 0 / 0 |
-| Traps answered anyway, gpt-oss / Mistral Small | 0 / 0 | 0 / 0 | 1 / 0 |
-| Median time, gpt-oss / Mistral Small | 13.3 s / 29.9 s | 10.3 s / 27.3 s | 11.4 s / 35.9 s |
+| | Keywords only (BM25) | Hybrid (BM25 + `bge-m3`) | + neighbouring excerpts | + table rows with their cells |
+|---|---|---|---|---|
+| The excerpt holding the answer reaches the model | 9/11 | 10/11 | 11/11 | 11/11 |
+| Correct answers, gpt-oss 20B | 13/16 | 13/16 | 13/16 | 13/16 |
+| Correct answers, Mistral Small 3.2 | 13/16 | 15/16 | 16/16 | 16/16 |
+| False abstentions, gpt-oss / Mistral Small | 1 / 2 | 1 / 0 | 0 / 0 | 0 / 0 |
+| Traps answered anyway, gpt-oss / Mistral Small | 0 / 0 | 0 / 0 | 1 / 0 | 1 / 0 |
+| Median time, gpt-oss / Mistral Small | 13.3 s / 29.9 s | 10.3 s / 27.3 s | 11.4 s / 35.9 s | 12.4 s / 34.1 s |
 
 Both models run with Ollama on an Apple M4 Pro (24 GB); the raw answers are in
 [`results/benchmark/`](results/benchmark/) and the chart is drawn by
@@ -148,17 +150,19 @@ Both models run with Ollama on an Apple M4 Pro (24 GB); the raw answers are in
 - **More text has a cost.** Neighbouring excerpts make prompts about 40% longer. Mistral
   Small reads about 140 tokens per second on this machine, so its median time rises from
   27.3 s to 35.9 s; gpt-oss is barely slower.
-- **gpt-oss stays at 13, with different errors.** Neighbouring excerpts fixed AXA, but they
-  also brought in more flattened tables, and gpt-oss misread two of them. One of those
-  misreads answers a trap question: it gave the 2025 dividend, paid in 2026, as the
-  dividend for 2026. All three of its errors are flattened tables.
+- **gpt-oss stays at 13: clean tables fixed one error and exposed another.** Neighbouring
+  excerpts fixed AXA but brought in more tables, flattened into runs of numbers, and gpt-oss
+  took the wrong cell in two of them. Table rows now keep their cells, and it reads BNP
+  Paribas' headcount right. None of its three errors is a misread cell any more: each time,
+  both figures are on the page, cleanly laid out, and it picks the wrong one. Mistral Small,
+  given the same passages, picks the right one each time.
 - **Each error was checked on the report page:**
 
 | Question (expected) | gpt-oss 20B | Cause |
 |---|---|---|
-| Air Liquide: dividend for fiscal 2026 *(trap: not in the report)* | €3.70 per share "for fiscal 2026": the dividend for 2025, paid on 20 May 2026 | **Flattened table:** in the dividend history, the row "2025 … 20 mai 2026 3,70" reads as one run of text. A neighbouring excerpt brought it in |
-| BNP Paribas: FTE of fully consolidated entities, end of 2025 (179,840) | 51,223, the first figure of the "TOTAL GROUPE" row of a country table (net banking income, €m); 179,840 ends the same row | **Flattened table**, brought in by a neighbouring excerpt. The excerpt that states 179,840 in a sentence (p. 780) was given too |
-| BNP Paribas: BCEF pre-tax income (€1,563m) | €1,759m, the line above in the same table, before the share of Wealth Management is removed | **Flattened table** (same error in the last two runs) |
+| Air Liquide: dividend for fiscal 2026 *(trap: not in the report)* | €3.70 per share "for fiscal 2026": the dividend for 2025, paid on 20 May 2026 | **Payment year taken for the fiscal year.** The dividend history now reads "2025 \| 20 mai 2026 \| 3,70", and the notes to the accounts state "au titre de 2025" in a sentence. Same answer before the tables were fixed |
+| BNP Paribas: BCEF pre-tax income (€1,563m) | €1,759m, the line "Résultat avant impôt" just above, before the share of Wealth Management is removed | **Wrong line** in a table it now gets cell by cell (same answer in every run since hybrid search) |
+| TotalEnergies: Refining & Chemicals, cut in Scope 1+2 CO2 emissions since 2015 (40%) | "8 Mt CO2e, from 22 to 14": the segment's **Scope 1** row in the emissions table (p. 181) | **Wrong scope.** The segment's key-figures page (p. 111), also given, states 40% for Scope 1+2. gpt-oss gave the right 40% in the previous run only; in the first runs it gave $1.5bn, the next figure of the flattened key-figures block |
 
 Mistral Small 3.2 answered every question correctly.
 
@@ -170,7 +174,8 @@ headcount in a country table on p. 916), and the runs were re-scored with
 `scripts/regrade_citations.py`, which reuses the saved answers and calls no model.
 
 With 16 questions, one question moves accuracy by 6 points, and a model can read the same
-page differently when the other excerpts change (gpt-oss on BNP Paribas): the set is being
+page differently when the other excerpts change (gpt-oss on BNP Paribas, then on
+TotalEnergies): the set is being
 grown to about 100 questions before finer conclusions. The Claude and Mistral API backends
 are implemented and tested offline with fakes; they are not in this benchmark because their
 APIs are paid.
@@ -189,7 +194,8 @@ APIs are paid.
 | The retrieval metric **counted a page as found** when any of its excerpts was retrieved. On AXA's p. 25, cut into six excerpts, the one retrieved was about another deal: the models never saw the answer, yet retrieval looked perfect | Retrieval now counts only the excerpt that holds the expected figures. The published "gold page found" counts (10 and 11 of 11) became 9 and 10 |
 | Embeddings alone ranked TotalEnergies' Refining & Chemicals page **82nd**: they matched the group's climate targets, not the segment name. Reciprocal Rank Fusion then pushed out the page BM25 ranked first | The two rankings are **interleaved**, so the first result of each search always reaches the model |
 | On AXA, the excerpt with the group's €2.2bn gain ranked **9th**, just outside the 8 given to the model, right after the excerpt retrieved from the same page. Mistral Small gave the €1,656m gain from the **parent company's own accounts** (AXA SA) instead; naming the group in the question did not help | **Neighbouring excerpts**: the excerpts just before and after the best results, on the same page, are added (4 at most) and merged into passages. The excerpt holding the answer now reaches the model for 11 of 11 questions, and both models answer AXA. The cost: prompts about 40% longer, and more flattened tables in them (next row) |
-| PDF text extraction **flattens tables** (`% % % m€ ...`): a row loses its column headers. Across the runs, models took the wrong cell five times: the next figure in a key-figures block (TotalEnergies), the 2024 column for 2025, the line above the right one, the first column of a total row (BNP Paribas), and the payment year for the fiscal year (Air Liquide). It is now the main source of errors | Next step: table-aware extraction (see roadmap) |
+| PDF text extraction **flattens tables** (`% % % m€ ...`): a row loses its column headers. Across the runs, models took the wrong cell five times: the next figure in a key-figures block (TotalEnergies), the 2024 column for 2025, the line above the right one, the first column of a total row (BNP Paribas), and the payment year for the fiscal year (Air Liquide). It was the main source of errors | **Table rows keep their cells** (see the design choices). gpt-oss now reads BNP Paribas' headcount row right. A clean table is not enough, though: it still takes the line above the right one and the payment year for the fiscal year, and a table it can now read led it to a new error (next row) |
+| With TotalEnergies' emissions table now readable, gpt-oss answered with the **Scope 1** row of the refining segment (22 → 14 Mt, a 36% fall) instead of the 40% **Scope 1+2** reduction printed on the segment's key-figures page | Not fixed: a scope error, like the segment-for-group one in the first row, not a reading error. The model was given both pages |
 
 ## Quick start
 
@@ -242,7 +248,7 @@ Docker: `docker build -t finrag . && docker run -p 8501:8501 -v "$PWD/data:/app/
 
 ```
 src/finrag/
-  ingest.py     PDF -> page-aware chunks
+  ingest.py     PDF -> page-aware chunks, table rows with their cells
   index.py      BM25 + optional dense embeddings (Ollama or sentence-transformers), interleaving,
                 neighbouring excerpts
   generate.py   Claude (native citations, refusal fallbacks), Mistral and Ollama backends
@@ -255,7 +261,7 @@ app/            Streamlit demo (URL parameters: ?q=...&company=LVMH&backend=olla
 docs/           screenshot, benchmark chart
 scripts/        draft eval questions, plot the benchmark, write the example report
 eval/           question format, example set
-tests/          77 tests on generated PDFs, no network or API key needed
+tests/          85 tests on generated PDFs, no network or API key needed
 ```
 
 ## Development
@@ -273,7 +279,7 @@ CI runs both on every push (GitHub Actions).
 - [ ] Grow the hand-checked set to ~100 questions, including multi-page ones
 - [x] Hybrid retrieval (BM25 + local embeddings), measured question by question
 - [x] Neighbouring excerpts of the best results, merged into passages
-- [ ] Table extraction (many figures live in tables that plain text extraction flattens): every remaining error in the benchmark comes from a flattened table
+- [x] Table rows that keep their cells (plain text extraction flattened them, the main source of errors)
 - [ ] BM25 statistics per report, then a reranker on the top 50 excerpts, once the question set is large enough to show a gain
 - [ ] Section titles in each excerpt, and removal of duplicate pages
 - [ ] Native Mistral citations (reference chunks through a tool message) instead of `[n]` markers

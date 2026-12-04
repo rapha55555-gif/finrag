@@ -10,7 +10,7 @@
   "needs_human_review": 0,
   "mean_cost_usd": 0.0,
   "total_cost_usd": 0.0,
-  "median_latency_s": 35.85871654213406,
+  "median_latency_s": 34.10439239558764,
   "models": [
     "mistral-small3.2"
   ]

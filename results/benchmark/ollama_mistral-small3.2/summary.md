@@ -9,4 +9,4 @@ Model: mistral-small3.2 - 16 questions
 | Retrieval hit rate (excerpt holding the answer in top-k) | 100.0% |
 | Citation accuracy (gold page cited) | 100.0% |
 | Mean cost per question (USD) | $0.0000 |
-| Median latency | 35.9 s |
+| Median latency | 34.1 s |

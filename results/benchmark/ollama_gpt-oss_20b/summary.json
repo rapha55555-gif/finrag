@@ -5,12 +5,12 @@
   "hallucination_rate": 0.2,
   "false_abstention_rate": 0.0,
   "retrieval_hit_rate": 1.0,
-  "citation_accuracy": 1.0,
+  "citation_accuracy": 0.9090909090909091,
   "empty_answers": 0,
   "needs_human_review": 0,
   "mean_cost_usd": 0.0,
   "total_cost_usd": 0.0,
-  "median_latency_s": 11.443848999915645,
+  "median_latency_s": 12.385564271127805,
   "models": [
     "gpt-oss:20b"
   ]

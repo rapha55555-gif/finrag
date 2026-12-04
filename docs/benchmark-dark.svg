@@ -3,7 +3,7 @@
   <title>finrag: two open models on real annual reports</title>
   <text x="28.0" y="40.0" font-size="18" font-weight="600" fill="#efefef" text-anchor="start">finrag: two open models on real annual reports</text>
   <text x="28.0" y="62.0" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="start">16 hand-checked questions on five CAC 40 annual reports, 5 of them traps whose answer is not in the report.</text>
-  <text x="28.0" y="80.0" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="start">Hybrid search (keywords + bge-m3 embeddings) with neighbouring excerpts. Run locally with Ollama on an Apple M4 Pro, at no cost.</text>
+  <text x="28.0" y="80.0" font-size="12" font-weight="400" fill="#9c9c9c" text-anchor="start">Hybrid search, neighbouring excerpts, table rows that keep their cells. Run locally with Ollama on an Apple M4 Pro, at no cost.</text>
   <rect x="28" y="100" width="12" height="12" rx="3" fill="#338ced"/>
   <text x="46.0" y="110.5" font-size="12" font-weight="400" fill="#efefef" text-anchor="start">gpt-oss 20B (OpenAI, open weights)</text>
   <rect x="284.8" y="100" width="12" height="12" rx="3" fill="#e76624"/>
@@ -27,8 +27,8 @@
   <text x="802.0" y="191.0" font-size="11" font-weight="400" fill="#efefef" text-anchor="start">100%</text>
   <text x="28.0" y="234.0" font-size="12" font-weight="500" fill="#efefef" text-anchor="start">Citation accuracy</text>
   <text x="28.0" y="249.0" font-size="11" font-weight="400" fill="#9c9c9c" text-anchor="start">higher is better</text>
-  <path d="M200.0,220.0 H792.0 A4.0,4.0 0 0 1 796.0,224.0 V230.0 A4.0,4.0 0 0 1 792.0,234.0 H200.0 Z" fill="#338ced"/>
-  <text x="802.0" y="231.0" font-size="11" font-weight="400" fill="#efefef" text-anchor="start">100%</text>
+  <path d="M200.0,220.0 H737.8 A4.0,4.0 0 0 1 741.8,224.0 V230.0 A4.0,4.0 0 0 1 737.8,234.0 H200.0 Z" fill="#338ced"/>
+  <text x="747.8" y="231.0" font-size="11" font-weight="400" fill="#efefef" text-anchor="start">91%</text>
   <path d="M200.0,238.0 H792.0 A4.0,4.0 0 0 1 796.0,242.0 V248.0 A4.0,4.0 0 0 1 792.0,252.0 H200.0 Z" fill="#e76624"/>
   <text x="802.0" y="249.0" font-size="11" font-weight="400" fill="#efefef" text-anchor="start">100%</text>
   <text x="28.0" y="292.0" font-size="12" font-weight="500" fill="#efefef" text-anchor="start">Hallucination rate</text>
@@ -53,8 +53,8 @@
   <text x="796.0" y="502.0" font-size="11" font-weight="400" fill="#9c9c9c" text-anchor="middle">40 s</text>
   <text x="28.0" y="462.0" font-size="12" font-weight="500" fill="#efefef" text-anchor="start">Median time per answer</text>
   <text x="28.0" y="477.0" font-size="11" font-weight="400" fill="#9c9c9c" text-anchor="start">lower is better</text>
-  <path d="M200.0,448.0 H366.5 A4.0,4.0 0 0 1 370.5,452.0 V458.0 A4.0,4.0 0 0 1 366.5,462.0 H200.0 Z" fill="#338ced"/>
-  <text x="376.5" y="459.0" font-size="11" font-weight="400" fill="#efefef" text-anchor="start">11.4 s</text>
-  <path d="M200.0,466.0 H730.3 A4.0,4.0 0 0 1 734.3,470.0 V476.0 A4.0,4.0 0 0 1 730.3,480.0 H200.0 Z" fill="#e76624"/>
-  <text x="740.3" y="477.0" font-size="11" font-weight="400" fill="#efefef" text-anchor="start">35.9 s</text>
+  <path d="M200.0,448.0 H380.5 A4.0,4.0 0 0 1 384.5,452.0 V458.0 A4.0,4.0 0 0 1 380.5,462.0 H200.0 Z" fill="#338ced"/>
+  <text x="390.5" y="459.0" font-size="11" font-weight="400" fill="#efefef" text-anchor="start">12.4 s</text>
+  <path d="M200.0,466.0 H704.2 A4.0,4.0 0 0 1 708.2,470.0 V476.0 A4.0,4.0 0 0 1 704.2,480.0 H200.0 Z" fill="#e76624"/>
+  <text x="714.2" y="477.0" font-size="11" font-weight="400" fill="#efefef" text-anchor="start">34.1 s</text>
 </svg>
