@@ -254,3 +254,12 @@ def test_the_model_receives_the_passages():
     result = RAG(_neighbour_index(), Recorder(), top_k=1, neighbours=1).ask("delta")
     assert [h.chunk.id for h in received] == ["A_2025:p2:c0-c1"]
     assert result.hits == received
+
+
+def test_merged_passage_keeps_table_rows_apart():
+    from finrag.index import _merge
+    from finrag.ingest import Chunk
+
+    first = Chunk("D:p1:c0", "D", "D", 2025, 1, "Ventes | 10 | 9\nMarge | 3")
+    second = Chunk("D:p1:c1", "D", "D", 2025, 1, "Marge | 3 | 2\nRésultat | 1 | 1")
+    assert _merge([first, second]).text == "Ventes | 10 | 9\nMarge | 3 | 2\nRésultat | 1 | 1"

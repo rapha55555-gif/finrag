@@ -198,20 +198,17 @@ def _merge(run: list[Chunk]) -> Chunk:
     one is the start of the next), so the repeated words are dropped."""
     if len(run) == 1:
         return run[0]
-    words = run[0].text.split()
+    words = re.findall(r"\S+\s*", run[0].text)  # words keep the line break after them
     for chunk in run[1:]:
-        following = chunk.text.split()
-        overlap = next(
-            (
-                n
-                for n in range(min(len(words), len(following)), 0, -1)
-                if words[-n:] == following[:n]
-            ),
-            0,
-        )
+        following = re.findall(r"\S+\s*", chunk.text)
+        a, b = [w.strip() for w in words], [w.strip() for w in following]
+        overlap = next((n for n in range(min(len(a), len(b)), 0, -1) if a[-n:] == b[:n]), 0)
+        # the space or line break that followed the last shared word
+        gap = following[overlap - 1][len(b[overlap - 1]) :] if overlap else " "
+        words[-1] = words[-1].rstrip() + (gap or " ")
         words += following[overlap:]
     last = run[-1].id.rsplit(":", 1)[-1]
-    return replace(run[0], id=f"{run[0].id}-{last}", text=" ".join(words))
+    return replace(run[0], id=f"{run[0].id}-{last}", text="".join(words).strip())
 
 
 class HybridIndex:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -315,21 +316,36 @@ class OllamaGenerator:
             client = ollama.Client(host=host)
         self.client = client
         self.model = model
+        self.retry_delays = (2.0, 10.0)  # seconds; see _chat
+
+    def _chat(self, messages: list[dict]):
+        """One chat request, retried twice, as for embeddings: Ollama's model runner can
+        stop mid-answer (seen during a benchmark: "unexpected EOF", status 500). Returns
+        the response and the time taken by the request that succeeded."""
+        for delay in (*self.retry_delays, None):
+            start = time.perf_counter()
+            try:
+                response = self.client.chat(
+                    model=self.model, messages=messages, options=OLLAMA_OPTIONS
+                )
+                return response, time.perf_counter() - start
+            except Exception as exc:
+                if delay is None:
+                    raise
+                print(f"{self.model} failed ({exc}), retrying in {delay:.0f} s", file=sys.stderr)
+                time.sleep(delay)
+        raise AssertionError("unreachable")
 
     def answer(self, question: str, hits: list[Hit]) -> Answer:
         if not hits:
             return Answer(text=NOT_FOUND, not_found=True, model=self.model)
 
-        start = time.perf_counter()
-        response = self.client.chat(
-            model=self.model,
-            messages=[
+        response, latency = self._chat(
+            [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": numbered_prompt(question, hits)},
-            ],
-            options=OLLAMA_OPTIONS,
+            ]
         )
-        latency = time.perf_counter() - start
 
         text, citations = cite_from_markers(response.message.content, hits)
         return Answer(

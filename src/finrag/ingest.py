@@ -1,11 +1,14 @@
 """Turn annual-report PDFs into page-aware text chunks.
 
-A chunk never spans two pages, so every answer can cite an exact page.
+A chunk never spans two pages, so every answer can cite an exact page. Table rows keep
+their cells apart ("Résultat avant impôt | 1 759 | 1 334 | + 31,8 %"), so a model can tell
+which figure sits in which column (see `page_text`).
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
@@ -53,9 +56,132 @@ def parse_doc_name(path: Path) -> tuple[str, int | None]:
     return company, year
 
 
-def clean_text(text: str) -> str:
-    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)  # re-join words hyphenated across lines
-    return re.sub(r"\s+", " ", text).strip()
+# --- tables -------------------------------------------------------------------------
+# Plain text extraction prints a table row as one run of words: "TOTAL GROUPE 51 223 0
+# 16 288 (3 890) (317) (4 207) 179 840" holds eight cells, and a model cannot tell which
+# figure is in which column. Two clues tell the cells apart:
+# - many reports write thousands with a non-breaking space ("51\u00a0223") and separate
+#   cells with an ordinary space;
+# - pypdf's layout mode places text where it is drawn, so columns are separated by wide
+#   gaps. It scrambles text set in two columns, so it is only used to split table rows.
+
+_SPACES = re.compile(r"[ \u00a0\u202f\t]+")
+_COLUMN_GAP = re.compile(r" {3,}")
+_THOUSANDS_NBSP = re.compile(r"\d[\u00a0\u202f]\d{3}(?!\d)")
+_THOUSANDS_SPACE = re.compile(r"(?<![\d,.])\d{1,3}(?: \d{3})+(?!\d)")
+_NOTE = re.compile(r"^\((?:[a-z]|\*{1,3})\)$")  # footnote marker: (a) (*)
+_NUMBERED_NOTE = re.compile(r"^\(\d{1,2}\)$")  # (1): a note after a label, (41) after a figure
+_VALUE = re.compile(
+    r"^[+\-–−]?\s?\(?\s?[+\-–−]?\s?\d[\d\s.,/]*\s?\)?\s?(?:%|[a-zA-Z€$/]{1,4})?$"
+)  # 1 234,5 | (466) | + 3,7 % | 1,5 G$ | 1,8 Mb/j | 2025/2024
+_NO_VALUE = {"-", "–", "—", "n.s.", "ns", "n.d.", "nd", "n/a", "n.m.", "nm", "na"}
+
+
+def _collapse(text: str) -> str:
+    return _SPACES.sub(" ", text).strip()
+
+
+def _is_value(cell: str) -> bool:
+    core = " ".join(part for part in cell.split(" ") if not _NOTE.match(part)).strip()
+    return bool(core) and (core.lower() in _NO_VALUE or bool(_VALUE.match(core)))
+
+
+def _as_row(cells: list[str]) -> list[str] | None:
+    """The cells, if they look like a table row: at least two figures, and figures in at
+    least half of the cells. A footnote marker stays with the cell before it."""
+    merged: list[str] = []
+    for cell in filter(None, cells):
+        parts = cell.split(" ")
+        note = all(_NOTE.match(part) for part in parts) or (
+            all(_NUMBERED_NOTE.match(part) for part in parts) and not _is_value(merged[-1])
+            if merged
+            else False
+        )
+        if merged and note:
+            merged[-1] += " " + cell
+        else:
+            merged.append(cell)
+    values = sum(_is_value(cell) for cell in merged)
+    return merged if len(merged) >= 2 and values >= 2 and 2 * values >= len(merged) else None
+
+
+def _cells_by_spaces(line: str) -> list[str] | None:
+    """For reports that write thousands with a non-breaking space: an ordinary space
+    between two figures separates two cells. The label is what comes before them."""
+    tokens = [t for t in re.split(r"[ \t]+", line.strip()) if t.strip("\u00a0\u202f")]
+    run = 0
+    for token in reversed(tokens):
+        if not (_NOTE.match(token.strip("\u00a0")) or _is_value(_collapse(token))):
+            break
+        run += 1
+    if run < 2:
+        return None
+    label = _collapse(" ".join(tokens[: len(tokens) - run]))
+    return _as_row([label] + [_collapse(t) for t in tokens[len(tokens) - run :]])
+
+
+def _layout_columns(page: PageObject) -> dict[str, list[str]]:
+    """Each line of the page in layout mode, keyed by its text, split at wide gaps."""
+    pypdf_logger = logging.getLogger("pypdf")
+    level = pypdf_logger.level
+    pypdf_logger.setLevel(logging.ERROR)  # font warnings do not affect positions
+    try:
+        layout = page.extract_text(extraction_mode="layout")
+    except Exception:  # layout mode is best effort: plain text is still extracted
+        return {}
+    finally:
+        pypdf_logger.setLevel(level)
+    columns: dict[str, list[str]] = {}
+    for line in layout.splitlines():
+        cells = [_collapse(cell) for cell in _COLUMN_GAP.split(line.strip())]
+        if len(cells) >= 2:
+            columns.setdefault(_collapse(line), cells)
+    return columns
+
+
+def _raw_text(page: PageObject) -> str:
+    raw = (visible_text(page) if is_spread_half(page) else page.extract_text()) or ""
+    return re.sub(r"(\w)-\n(\w)", r"\1\2", raw)  # re-join words hyphenated across lines
+
+
+def thousands_with_nbsp(texts: list[str]) -> bool:
+    """Does the report write thousands with a non-breaking space ("51\u00a0223")? A report
+    writes them one way, so this is decided on the whole report, not page by page."""
+    nbsp = sum(len(_THOUSANDS_NBSP.findall(text)) for text in texts)
+    return nbsp > sum(len(_THOUSANDS_SPACE.findall(text)) for text in texts)
+
+
+def page_text(page: PageObject, nbsp: bool | None = None, raw: str | None = None) -> str:
+    """The page's text: running text as paragraphs, and each table row or key figure on a
+    line of its own, cells separated by " | ". `nbsp`: how the report writes thousands
+    (see `thousands_with_nbsp`), decided on this page alone if not given."""
+    raw = _raw_text(page) if raw is None else raw
+    nbsp = thousands_with_nbsp([raw]) if nbsp is None else nbsp
+    columns: dict[str, list[str]] | None = None  # layout mode, read only if needed
+
+    lines: list[str] = []
+    paragraph: list[str] = []
+    for line in raw.splitlines():
+        text = _collapse(line)
+        if not text:
+            continue
+        # Even such reports print a few figures with ordinary spaces: "22 023" could be one
+        # figure or two cells, so ambiguous lines are left to the layout.
+        if nbsp and (_THOUSANDS_NBSP.search(line) or not _THOUSANDS_SPACE.search(line)):
+            cells = _cells_by_spaces(line)
+        else:
+            columns = _layout_columns(page) if columns is None else columns
+            cells = _as_row(columns[text]) if text in columns else None
+        if cells or _is_value(text):
+            if paragraph:
+                lines.append(" ".join(paragraph))
+                paragraph = []
+            lines.append(" | ".join(cells) if cells else text)
+        else:
+            paragraph.append(text)
+    if paragraph:
+        lines.append(" ".join(paragraph))
+    return "\n".join(lines)
 
 
 def is_spread_half(page: PageObject) -> bool:
@@ -82,25 +208,25 @@ def visible_text(page: PageObject, margin: float = 2.0) -> str:
 
 
 def extract_pages(pdf_path: Path) -> list[str]:
-    """One string per page. For a half of a two-page spread, only the visible half is kept,
-    otherwise every passage would be attributed to both pages of the spread."""
-    reader = PdfReader(pdf_path)
-    return [
-        clean_text((visible_text(page) if is_spread_half(page) else page.extract_text()) or "")
-        for page in reader.pages
-    ]
+    """One string per page (see `page_text`). For a half of a two-page spread, only the
+    visible half is kept, otherwise every passage would be attributed to both pages."""
+    pages = PdfReader(pdf_path).pages
+    raws = [_raw_text(page) for page in pages]
+    nbsp = thousands_with_nbsp(raws)
+    return [page_text(page, nbsp, raw) for page, raw in zip(pages, raws, strict=True)]
 
 
 def split_words(text: str, size: int, overlap: int) -> list[str]:
+    """Overlapping windows of `size` words. Line breaks are kept, so table rows stay rows."""
     if overlap >= size:
         raise ValueError("overlap must be smaller than the chunk size")
-    words = text.split()
+    words = re.findall(r"\S+\s*", text)  # each word with the space or line break after it
     if not words:
         return []
     step = size - overlap
     windows = []
     for start in range(0, len(words), step):
-        windows.append(" ".join(words[start : start + size]))
+        windows.append("".join(words[start : start + size]).strip())
         if start + size >= len(words):
             break
     return windows

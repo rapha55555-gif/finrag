@@ -118,6 +118,30 @@ def test_ollama_parses_bracket_citations(index):
     assert requests[0]["options"]["num_ctx"] >= 8192
 
 
+def test_ollama_retries_when_the_model_runner_stops(index):
+    hits = index.search("effectifs salariés", k=3)
+    reply = NS(message=NS(content="3 210 salariés [1]."), prompt_eval_count=1, eval_count=1)
+    calls = []
+
+    def chat(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("unexpected EOF (status code: 500)")
+        return reply
+
+    generator = OllamaGenerator(client=NS(chat=chat))
+    generator.retry_delays = (0.0, 0.0)
+    assert generator.answer("q", hits).text == "3 210 salariés [1]." and len(calls) == 2
+
+    def dead(**kwargs):
+        raise ConnectionError("Ollama is not running")
+
+    generator = OllamaGenerator(client=NS(chat=dead))
+    generator.retry_delays = (0.0, 0.0)
+    with pytest.raises(ConnectionError):
+        generator.answer("q", hits)
+
+
 def test_ollama_markers_are_renumbered_to_match_the_citation_list(index):
     hits = index.search("chiffre d'affaires effectifs salariés", k=3)
     reply = NS(message=NS(content="A [3], B [1], A again [3]."), prompt_eval_count=1, eval_count=1)
